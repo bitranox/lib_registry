@@ -127,6 +127,74 @@ def test_main_returns_zero_on_success() -> None:
     assert exit_code == 0
 
 
+_MISSING_KEY = "HKLM\\SOFTWARE\\DoesNotExist_lib_registry_test"
+
+
+@pytest.mark.os_agnostic
+@pytest.mark.parametrize(
+    ("flags", "shows_traceback"),
+    [(("--no-traceback", "--traceback"), True), (("--traceback", "--no-traceback"), False)],
+)
+def test_the_last_traceback_flag_decides_as_click_parses_it(
+    flags: tuple[str, ...],
+    shows_traceback: bool,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Of --traceback and --no-traceback the last one wins, as click parses it."""
+    exit_code = cli_mod.main([*flags, "get", _MISSING_KEY, "value"])
+
+    assert exit_code == 1
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert ("Traceback" in output) is shows_traceback
+    assert "RegistryKeyNotFoundError" in output
+
+
+@pytest.mark.os_agnostic
+def test_a_computer_name_spelled_no_traceback_keeps_the_traceback(capsys: pytest.CaptureFixture[str]) -> None:
+    """A '--no-traceback' token click reads as the --computer value does not turn tracebacks off."""
+    exit_code = cli_mod.main(["--computer", "--no-traceback", "get", _MISSING_KEY, "value"])
+
+    assert exit_code == 1
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert "--no-traceback" in output
+    assert "Traceback" in output
+
+
+@pytest.mark.os_agnostic
+@pytest.mark.parametrize("flags", [(), ("--no-traceback",)])
+def test_a_usage_error_prints_click_s_message_and_exits_2(flags: tuple[str, ...], capsys: pytest.CaptureFixture[str]) -> None:
+    """click refuses an unknown command before the traceback flag is recorded: its message, exit 2."""
+    exit_code = cli_mod.main([*flags, "no-such-command"])
+
+    assert exit_code == 2
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert "No such command" in output
+    assert "Traceback" not in output
+
+
+@pytest.mark.os_agnostic
+def test_main_with_an_empty_argument_list_never_reads_the_interpreter_s_arguments(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """main([]) means no arguments: a --no-traceback on the interpreter's own command line is not read."""
+
+    def boom(**_kwargs: object) -> None:
+        raise RuntimeError("boom without arguments")
+
+    monkeypatch.setattr(sys, "argv", ["lib_registry", "--no-traceback"])
+    monkeypatch.setattr(cli_mod, "cli", boom)
+
+    exit_code = cli_mod.main([])
+
+    assert exit_code == 1
+    captured = capsys.readouterr()
+    assert "Traceback" in captured.out + captured.err
+
+
 @pytest.mark.os_agnostic
 def test_version_option_displays_version(cli_runner: CliRunner) -> None:
     result = cli_runner.invoke(cli_mod.cli, ["--version"])

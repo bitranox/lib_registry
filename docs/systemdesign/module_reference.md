@@ -202,6 +202,10 @@ range validation for REG_DWORD (0..4294967295) and REG_QWORD (0..2**64-1).
 * **Purpose:** Entry point for console scripts and module execution.
 * **Input:** Optional argv sequence (defaults to sys.argv[1:]).
 * **Output:** Integer exit code.
+* **Errors:** Shows a full traceback unless `--no-traceback` is the flag click parsed, the last of
+  `--traceback`/`--no-traceback` winning; it hands click a `CliContext` that the root callback
+  fills. A usage error click raises while parsing (unknown command or option, a bad `--type`
+  value for `set`) prints click's message and exits 2.
 * **Location:** src/lib_registry/cli.py
 
 ### __init__conf__.print_info

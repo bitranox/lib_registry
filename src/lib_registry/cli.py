@@ -6,7 +6,6 @@ maintaining clean separation of concerns.
 """
 
 import json
-import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -68,6 +67,10 @@ _ERROR_STYLE = Style(color="red", bold=True)
 @dataclass
 class CliContext:
     """Typed context object for Click's ``ctx.obj``.
+
+    :func:`main` hands one to click; the root callback fills it from the parsed global options, so
+    :func:`main` reads the ``--traceback`` flag as click parsed it (the last one given wins). Until
+    that callback runs ``traceback`` holds its default, so an error raised before it shows one.
 
     Attributes:
         traceback: Whether to show full Python traceback on errors.
@@ -151,6 +154,8 @@ def cli(ctx: click.Context, *, traceback: bool, quiet: bool, json_output: bool, 
     """
     cli_ctx = ctx.ensure_object(CliContext)
     cli_ctx.traceback = traceback
+    if traceback:
+        install_rich_traceback(show_locals=True)
     cli_ctx.quiet = quiet
     cli_ctx.json_output = json_output
     cli_ctx.computer = computer
@@ -469,19 +474,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         0
 
     """
-    argv_list = list(argv) if argv else sys.argv[1:]
-    show_traceback = "--no-traceback" not in argv_list
-
-    if show_traceback:
-        install_rich_traceback(show_locals=True)
-
+    # click's own parse decides --traceback/--no-traceback (last one wins) and records it in the
+    # context object; a raw scan of argv would also read an option's value, or the interpreter's
+    # own arguments for main([]).
+    context = CliContext()
     try:
-        cli(args=argv, standalone_mode=False, prog_name=__init__conf__.shell_command)
+        cli(args=argv, standalone_mode=False, prog_name=__init__conf__.shell_command, obj=context)
         return 0
     except SystemExit as exc:
         return _exit_code_from(exc)
+    except click.ClickException as exc:
+        # A usage error click raises while parsing, before the root callback records the flag.
+        exc.show()
+        return exc.exit_code
     except Exception as exc:
-        _print_error(exc, show_traceback=show_traceback)
+        _print_error(exc, show_traceback=context.traceback)
         return 1
 
 

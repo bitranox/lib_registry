@@ -5,6 +5,16 @@ the [Keep a Changelog](https://keepachangelog.com/) format.
 
 ## [Unreleased]
 
+### Fixed
+
+- The CLI decides the traceback from the `--traceback/--no-traceback` flag as click parses it, the
+  last one winning. `main()` used to scan the raw arguments for `--no-traceback`, so
+  `--no-traceback --traceback get ...` hid the traceback, a `--computer` value spelled
+  `--no-traceback` turned it off, and `main([])` read the interpreter's own arguments.
+- A usage error (unknown command or option, a bad `set --type` value) prints click's message and
+  exits 2. It used to be printed as an exception, with a traceback unless `--no-traceback` was
+  given, and exit 1.
+
 ## [3.4.0] - 2026-11-24
 
 ### Added
