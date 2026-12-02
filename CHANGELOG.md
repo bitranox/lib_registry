@@ -5,6 +5,8 @@ the [Keep a Changelog](https://keepachangelog.com/) format.
 
 ## [Unreleased]
 
+## [3.4.1] - 2026-12-02
+
 ### Fixed
 
 - The CLI decides the traceback from the `--traceback/--no-traceback` flag as click parses it, the
