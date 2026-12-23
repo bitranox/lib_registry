@@ -21,9 +21,16 @@ from collections.abc import Callable, Iterator
 from types import TracebackType
 
 from . import _ntapi
-from ._helpers import get_key_as_string, resolve_key
+from ._helpers import get_key_as_string, normalize_separators, resolve_key, strip_backslashes
 from ._ntapi import NativeRegistry, NativeReply
-from ._winreg_setup import KEY_READ, KEY_WOW64_64KEY, hive_names_hashed_by_int, main_key_hashed_by_name
+from ._winreg_setup import (
+    KEY_ENUMERATE_SUB_KEYS,
+    KEY_QUERY_VALUE,
+    KEY_WOW64_32KEY,
+    KEY_WOW64_64KEY,
+    hive_names_hashed_by_int,
+    main_key_hashed_by_name,
+)
 from .exceptions import (
     RegistryError,
     RegistryHandleInvalidError,
@@ -44,6 +51,9 @@ _NATIVE_HIVE_PATHS = {
     main_key_hashed_by_name["hkcc"]: "\\Registry\\Machine\\System\\CurrentControlSet\\Hardware Profiles\\Current",
 }
 _CURRENT_USER = main_key_hashed_by_name["hkcu"]
+
+#: KEY_READ also asks for rights reading does not need, and some readable keys refuse those.
+_READ_ACCESS = KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS | KEY_WOW64_64KEY
 
 #: Enough for nearly every answer; a larger one is asked for again with the size Windows names.
 _FIRST_BUFFER_SIZE = 4096
@@ -126,7 +136,8 @@ class RawKey:
         r"""Open a subkey by the exact name ``subkeys()`` gave, or by a ``\``-separated path below this key.
 
         ``/`` is an ordinary character of a key name here. A registry link is opened itself instead
-        of the key it points at, so a walk down the tree cannot loop.
+        of the key it points at, so a walk that opens one listed name at a time cannot loop. Only
+        the last part of a path is treated so: links before it are followed.
 
         Args:
             name: The name or relative path.
@@ -137,15 +148,15 @@ class RawKey:
         Raises:
             RegistryKeyNotFoundError: If the subkey does not exist.
             RegistryKeyAccessDeniedError: If the caller may not read the subkey.
-            RegistryKeyError: If the name is empty or longer than Windows can take.
+            RegistryKeyError: If the name is empty or longer than 65534 bytes.
             RegistryHandleInvalidError: If this key is closed.
-            RegistryNativeError: For any other status Windows returns.
+            RegistryNativeError: For any other status Windows returns, among them a name part too
+                long for a key, and the performance keys below ``Perflib`` that Windows generates.
         """
         path = f"{self.path}\\{name}"
         parent = self._open_handle()
         reply = self._native.open_key(parent, _name_bytes(name), access=self._access, open_link=True)
-        _raise_for_status(reply.status, path)
-        return RawKey(self._native, reply.result, path=path, access=self._access)
+        return _opened(self._native, reply, path=path, access=self._access)
 
     def close(self) -> None:
         """Close the key; closing it again does nothing."""
@@ -186,7 +197,7 @@ def open_raw_key(
     key: str | int,
     sub_key: str = "",
     *,
-    access: int = KEY_READ | KEY_WOW64_64KEY,
+    access: int = _READ_ACCESS,
     native: NativeRegistry | None = None,
 ) -> RawKey:
     r"""Open a registry key for exact reading.
@@ -198,7 +209,7 @@ def open_raw_key(
     Args:
         key: A path starting with a hive (``'HKLM/SOFTWARE'``) or a ``HKEY_*`` constant.
         sub_key: A path relative to *key*.
-        access: The access mask; the default reads the 64-bit view.
+        access: The access mask; the default asks for reading only, in the 64-bit view.
         native: The native calls to use instead of this machine's; for tests.
 
     Returns:
@@ -210,24 +221,37 @@ def open_raw_key(
             (``HKEY_CLASSES_ROOT``, ``HKEY_PERFORMANCE_DATA``, ``HKEY_DYN_DATA``).
         RegistryKeyNotFoundError: If the key does not exist.
         RegistryKeyAccessDeniedError: If the caller may not read the key.
-        RegistryKeyError: If the path is longer than Windows can take.
+        RegistryKeyError: If the path is longer than 65534 bytes, or *access* asks for the 32-bit
+            view, which Windows does not offer here: name ``WOW6432Node`` in the path instead.
         RegistryNativeError: For any other status Windows returns.
     """
     native = native or _ntapi.native_registry()
     if native is None:
         raise RegistryPlatformError(f"the raw registry reader needs Windows; this is {sys.platform}")
-    hive, path = resolve_key(key, sub_key)
+    if access & KEY_WOW64_32KEY:
+        # A 64-bit process gets the 64-bit view whatever this flag says: ntdll ignores it.
+        raise RegistryKeyError("the raw reader has no 32-bit view; read the WOW6432Node key instead")
+    start = strip_backslashes(normalize_separators(key)) if isinstance(key, str) else key
+    hive, path = resolve_key(start, sub_key)
+    # ntdll refuses a relative path with a leading separator, and one key gets one spelling.
+    path = "\\".join(part for part in path.split("\\") if part)
     name = get_key_as_string(hive)
     reply = _open_hive(native, hive, access=access)
-    _raise_for_status(reply.status, name)
-    root = RawKey(native, reply.result, path=name, access=access)
+    root = _opened(native, reply, path=name, access=access)
     if not path:
         return root
     with root:
         full_path = f"{name}\\{path}"
         reply = native.open_key(reply.result, _name_bytes(path), access=access, open_link=False)
-        _raise_for_status(reply.status, full_path)
-        return RawKey(native, reply.result, path=full_path, access=access)
+        return _opened(native, reply, path=full_path, access=access)
+
+
+def _opened(native: NativeRegistry, reply: NativeReply, *, path: str, access: int) -> RawKey:
+    """Wrap the handle of a successful open; close it when Windows returned one with another status."""
+    if reply.status != _ntapi.STATUS_SUCCESS and reply.result:
+        native.close(reply.result)
+    _raise_for_status(reply.status, path)
+    return RawKey(native, reply.result, path=path, access=access)
 
 
 def _open_hive(native: NativeRegistry, hive: int, *, access: int) -> NativeReply:
@@ -271,4 +295,6 @@ def _error_for_status(status: int, path: str) -> RegistryError:
         return RegistryKeyAccessDeniedError(f"access denied to registry key: {path}")
     if status == _ntapi.STATUS_INVALID_HANDLE:
         return RegistryHandleInvalidError(f"invalid handle for registry key: {path}")
+    if status == _ntapi.STATUS_PREDEFINED_HANDLE:
+        return RegistryNativeError(f"registry key is generated by Windows and stores nothing: {path}", ntstatus=status)
     return RegistryNativeError(f"Windows returned status 0x{status:08X} for registry key: {path}", ntstatus=status)

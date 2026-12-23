@@ -1,5 +1,8 @@
 """Typed exception hierarchy for registry operations."""
 
+from collections.abc import Callable
+from functools import partial
+
 
 class RegistryError(Exception):
     """Base exception for all registry operations."""
@@ -65,7 +68,7 @@ class RegistryPlatformError(RegistryError):
     """Raised when a feature needs the real Windows registry and this is not Windows."""
 
 
-class RegistryNativeError(RegistryError):
+class RegistryNativeError(RegistryKeyError):
     """Raised by the raw reader for a Windows status no other exception describes.
 
     Attributes:
@@ -75,3 +78,7 @@ class RegistryNativeError(RegistryError):
     def __init__(self, message: str, *, ntstatus: int) -> None:
         super().__init__(message)
         self.ntstatus = ntstatus
+
+    def __reduce__(self) -> tuple[Callable[..., "RegistryNativeError"], tuple[object, ...]]:
+        """Rebuild with the keyword argument, which the inherited method leaves out."""
+        return partial(type(self), ntstatus=self.ntstatus), self.args

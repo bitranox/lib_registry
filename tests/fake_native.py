@@ -11,6 +11,8 @@ OVERFLOW = 0x80000005
 TOO_SMALL = 0xC0000023
 DENIED = 0xC0000022
 NOT_FOUND = 0xC0000034
+BAD_PATH = 0xC000003B
+PREDEFINED_HANDLE = 0x40000016
 NO_DATA_OFFSET = 0xFFFFFFFF
 
 
@@ -22,6 +24,7 @@ class FakeKey:
     subkeys: dict[str, "FakeKey"] = field(default_factory=dict[str, "FakeKey"])
     written: int = 0
     open_status: int = SUCCESS
+    class_name: str = "a class name"
 
 
 def _utf16(text: str) -> bytes:
@@ -46,20 +49,23 @@ class FakeNativeRegistry:
         self.open_handles: dict[int, FakeKey] = {}
         self.opens: list[tuple[str, int, bool]] = []
         self.query_status = SUCCESS
+        self.enumerate_failure: tuple[int, int] | None = None
         self._next_handle = 4
 
     def _hand_out(self, key: FakeKey) -> NativeReply:
-        if key.open_status != SUCCESS:
+        if key.open_status not in (SUCCESS, PREDEFINED_HANDLE):
             return NativeReply(key.open_status, 0)
         self._next_handle += 4
         self.open_handles[self._next_handle] = key
-        return NativeReply(SUCCESS, self._next_handle)
+        return NativeReply(key.open_status, self._next_handle)
 
     def open_key(self, parent: int, name: bytes, *, access: int, open_link: bool) -> NativeReply:
         text = name.decode("utf-16-le", "surrogatepass")
         self.opens.append((text, access, open_link))
         if not parent:
             return self._hand_out(self.roots[text]) if text in self.roots else NativeReply(NOT_FOUND, 0)
+        if text.startswith("\\"):
+            return NativeReply(BAD_PATH, 0)
         key = self.open_handles[parent]
         for part in text.split("\\"):
             if part not in key.subkeys:
@@ -77,11 +83,13 @@ class FakeNativeRegistry:
         if self.query_status != SUCCESS:
             return NativeReply(self.query_status, 0)
         key = self.open_handles[handle]
-        class_name = _utf16("a class name")
+        class_name = _utf16(key.class_name)
         answer = struct.pack("<qIIIIIIIII", key.written, 0, 44, len(class_name), len(key.subkeys), 0, 0, len(key.values), 0, 0)
         return _reply(answer + class_name, len(answer), buffer)
 
     def enumerate_key(self, handle: int, index: int, buffer: bytearray) -> NativeReply:
+        if self.enumerate_failure and index == self.enumerate_failure[0]:
+            return NativeReply(self.enumerate_failure[1], 0)
         items = list(self.open_handles[handle].subkeys.items())
         if index >= len(items):
             return NativeReply(NO_MORE, 0)
@@ -90,6 +98,8 @@ class FakeNativeRegistry:
         return _reply(answer, 16, buffer)
 
     def enumerate_value(self, handle: int, index: int, buffer: bytearray) -> NativeReply:
+        if self.enumerate_failure and index == self.enumerate_failure[0]:
+            return NativeReply(self.enumerate_failure[1], 0)
         values = self.open_handles[handle].values
         if index >= len(values):
             return NativeReply(NO_MORE, 0)

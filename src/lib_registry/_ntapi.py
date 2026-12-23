@@ -13,6 +13,7 @@ import sys
 from typing import NamedTuple, Protocol
 
 STATUS_SUCCESS = 0x00000000
+STATUS_PREDEFINED_HANDLE = 0x40000016
 STATUS_BUFFER_OVERFLOW = 0x80000005
 STATUS_NO_MORE_ENTRIES = 0x8000001A
 STATUS_INVALID_HANDLE = 0xC0000008
@@ -36,7 +37,7 @@ class NativeReply(NamedTuple):
 
     Attributes:
         status: The NTSTATUS code as an unsigned 32-bit number.
-        result: The opened handle, or the number of bytes the full answer needs.
+        result: The opened handle (a status other than 0 can bring one too), or the number of bytes the full answer needs.
     """
 
     status: int
