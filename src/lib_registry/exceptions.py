@@ -55,3 +55,23 @@ class RegistryHandleInvalidError(RegistryError):
 
 class RegistryNetworkConnectionError(RegistryError):
     """Raised when a remote computer cannot be reached."""
+
+
+class RegistryKeyAccessDeniedError(RegistryKeyError):
+    """Raised by the raw reader when the caller may not read a registry key."""
+
+
+class RegistryPlatformError(RegistryError):
+    """Raised when a feature needs the real Windows registry and this is not Windows."""
+
+
+class RegistryNativeError(RegistryError):
+    """Raised by the raw reader for a Windows status no other exception describes.
+
+    Attributes:
+        ntstatus: The NTSTATUS code Windows returned, as an unsigned 32-bit number.
+    """
+
+    def __init__(self, message: str, *, ntstatus: int) -> None:
+        super().__init__(message)
+        self.ntstatus = ntstatus

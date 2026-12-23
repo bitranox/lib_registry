@@ -19,7 +19,7 @@ from typing import NamedTuple
 
 from ._winreg_setup import RegData
 
-__all__ = ["KeyInfo", "RegValue", "ResolvedKey", "TypedValue"]
+__all__ = ["KeyInfo", "RawSubkey", "RawValue", "RegValue", "ResolvedKey", "TypedValue"]
 
 
 class ResolvedKey(NamedTuple):
@@ -71,4 +71,30 @@ class RegValue(NamedTuple):
 
     name: str
     data: RegData
+    reg_type: int
+
+
+class RawSubkey(NamedTuple):
+    """One subkey as the kernel lists it.
+
+    Attributes:
+        name: The exact name; it can hold NUL characters and lone surrogates.
+        last_modified_win_timestamp: Last write time in 100 ns intervals since 1601-01-01.
+    """
+
+    name: str
+    last_modified_win_timestamp: int
+
+
+class RawValue(NamedTuple):
+    """One value with the exact bytes stored for it.
+
+    Attributes:
+        name: The exact name, ``''`` for the default value; it can hold NUL characters.
+        data: The stored bytes, not decoded and not checked against ``reg_type``.
+        reg_type: The stored 32-bit type, which need not be a known ``REG_*`` constant.
+    """
+
+    name: str
+    data: bytes
     reg_type: int

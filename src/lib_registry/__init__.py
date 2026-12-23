@@ -41,18 +41,22 @@ from .exceptions import (
     RegistryError,
     RegistryHandleInvalidError,
     RegistryHKeyError,
+    RegistryKeyAccessDeniedError,
     RegistryKeyCreateError,
     RegistryKeyDeleteError,
     RegistryKeyError,
     RegistryKeyExistsError,
     RegistryKeyNotFoundError,
+    RegistryNativeError,
     RegistryNetworkConnectionError,
+    RegistryPlatformError,
     RegistryValueDeleteError,
     RegistryValueError,
     RegistryValueNotFoundError,
     RegistryValueWriteError,
 )
-from .records import KeyInfo, RegValue, ResolvedKey, TypedValue
+from .raw import RawKey, open_raw_key
+from .records import KeyInfo, RawSubkey, RawValue, RegValue, ResolvedKey, TypedValue
 from .registry import Registry
 
 __all__ = [
@@ -71,6 +75,9 @@ __all__ = [
     "KEY_WRITE",
     # Registry API
     "KeyInfo",
+    "RawKey",
+    "RawSubkey",
+    "RawValue",
     "RegData",
     "RegValue",
     "Registry",
@@ -78,12 +85,15 @@ __all__ = [
     "RegistryError",
     "RegistryHKeyError",
     "RegistryHandleInvalidError",
+    "RegistryKeyAccessDeniedError",
     "RegistryKeyCreateError",
     "RegistryKeyDeleteError",
     "RegistryKeyError",
     "RegistryKeyExistsError",
     "RegistryKeyNotFoundError",
+    "RegistryNativeError",
     "RegistryNetworkConnectionError",
+    "RegistryPlatformError",
     "RegistryValueDeleteError",
     "RegistryValueError",
     "RegistryValueNotFoundError",
@@ -99,6 +109,7 @@ __all__ = [
     "l_hive_names",
     "main_key_hashed_by_name",
     "normalize_separators",
+    "open_raw_key",
     "print_info",
     "reg_type_names_hashed_by_int",
     "remove_hive_from_key_str_if_present",
