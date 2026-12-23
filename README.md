@@ -29,6 +29,7 @@ simulated registry so tests and code run everywhere.
 - Remote computer registry access
 - SID enumeration and username resolution
 - Save/load registry subtrees to/from files
+- Raw reader for the exact stored bytes, types and names (Windows)
 - WOW64 32/64-bit registry view support
 - Registry reflection control
 - Cross-platform via `fake_winreg` on Linux/macOS
@@ -789,6 +790,46 @@ reg.delete_value("HKCU/Software/MyApp", "Name")
 
 ---
 
+### Raw Reading (Windows)
+
+`Registry` decodes a value by its declared type, as `winreg` does. For comparing, recording or
+examining a registry that loses data: a `REG_DWORD` stored with fewer than four bytes comes back with
+random extra bytes, text behind an inner NUL is dropped, and a value name is cut at a NUL. The raw
+reader returns the stored bytes, the stored type and the full names.
+
+```python
+from lib_registry import open_raw_key
+
+with open_raw_key("HKLM/SOFTWARE") as key:
+    print(key.info())  # KeyInfo(number_of_subkeys, number_of_values, last_modified_win_timestamp)
+    for value in key.values():
+        print(value.name, value.reg_type, value.data.hex())
+    for subkey in key.subkeys():
+        with key.open_subkey(subkey.name) as child:
+            print(child.path, child.info())
+```
+
+| Name                                         | What it does                                                             |
+|----------------------------------------------|--------------------------------------------------------------------------|
+| `open_raw_key(key, sub_key="", *, access=...)` | opens a key; the default access reads the 64-bit view                    |
+| `RawKey.info()`                              | `KeyInfo` with the counts and the last write time                        |
+| `RawKey.values()`                            | yields `RawValue(name, data, reg_type)`, one at a time                   |
+| `RawKey.subkeys()`                           | yields `RawSubkey(name, last_modified_win_timestamp)`                    |
+| `RawKey.open_subkey(name)`                   | opens a subkey by its exact name; `/` is an ordinary character here      |
+| `RawKey.close()`                             | closes the key; a `with` block does it for you                           |
+
+- It reads only, and only the local machine. On other systems `open_raw_key` raises
+  `RegistryPlatformError`, because `fake_winreg` keeps decoded data and has no raw bytes.
+- `HKEY_CLASSES_ROOT` is refused: it is a merged view without a key of its own. Read
+  `HKLM\SOFTWARE\Classes` and `HKCU\Software\Classes`.
+- `open_subkey` opens a registry link itself, not the key it points at, so a walk cannot loop.
+- A walk can catch `RegistryKeyError` per key, note it and go on. It covers a key you may not read
+  (`RegistryKeyAccessDeniedError`), one deleted meanwhile (`RegistryKeyNotFoundError`), and the few
+  performance keys below `Perflib` that Windows generates and does not store (`RegistryNativeError`).
+- The 32-bit view flag `KEY_WOW64_32KEY` is refused: read the `WOW6432Node` key instead.
+
+---
+
 ### File Operations
 
 #### `save_key(key, file_name, sub_key='')`
@@ -946,6 +987,8 @@ RegistryError
     RegistryKeyExistsError
     RegistryKeyCreateError
     RegistryKeyDeleteError
+    RegistryKeyAccessDeniedError
+    RegistryNativeError
   RegistryValueError
     RegistryValueNotFoundError
     RegistryValueDeleteError
@@ -953,6 +996,7 @@ RegistryError
   RegistryHKeyError
   RegistryNetworkConnectionError
   RegistryHandleInvalidError
+  RegistryPlatformError
 ```
 
 ```python

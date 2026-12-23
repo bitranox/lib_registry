@@ -9,6 +9,8 @@ Complete
 **Related Files:**
 
 * src/lib_registry/registry.py (the `Registry` class)
+* src/lib_registry/raw.py (the raw reader)
+* src/lib_registry/_ntapi.py (native Windows calls of the raw reader)
 * src/lib_registry/exceptions.py (exception hierarchy)
 * src/lib_registry/records.py (`NamedTuple` records)
 * src/lib_registry/_helpers.py (key-path helpers)
@@ -39,6 +41,10 @@ cross-platform development experience.
   `__all__`, every name it defined before the 3.1.1 module split, so
   `from lib_registry.registry import ...` written against 3.0 keeps working
   (pinned by `tests/test_public_api.py`).
+* `raw.py` holds the raw reader (`open_raw_key`, `RawKey`): the exact stored
+  bytes, types and names of the live Windows registry, which `winreg` does not
+  give. `_ntapi.py` holds the `ntdll` calls behind the `NativeRegistry`
+  protocol, so `raw.py` runs on every platform against a fake.
 * `exceptions.py` holds the exception hierarchy, `records.py` the `NamedTuple`
   records, `_helpers.py` the key-path helpers (including `normalize_separators`
   for forward-slash support).
@@ -62,10 +68,10 @@ each layer importing only from those below it):
 ```
 cli.py (and __main__.py)
 _cli_helpers.py
-registry.py
+registry.py | raw.py
 _helpers.py
 records.py
-exceptions.py | _winreg_setup.py   -> winreg / fake_winreg
+exceptions.py | _winreg_setup.py | _ntapi.py   -> winreg / fake_winreg / ntdll
 ```
 
 **Data Flow:**
@@ -111,7 +117,9 @@ exceptions.py | _winreg_setup.py   -> winreg / fake_winreg
 * **Key subclasses:** `RegistryKeyNotFoundError`, `RegistryKeyCreateError`,
   `RegistryKeyDeleteError`, `RegistryValueNotFoundError`,
   `RegistryValueWriteError` (chains root cause via `from exc`),
-  `RegistryHKeyError`, `RegistryNetworkConnectionError`
+  `RegistryHKeyError`, `RegistryNetworkConnectionError`; from the raw reader
+  `RegistryKeyAccessDeniedError`, `RegistryPlatformError` and
+  `RegistryNativeError` (carries the `ntstatus`)
 * **Location:** src/lib_registry/exceptions.py
 
 ### Helper Functions
@@ -151,6 +159,8 @@ compares like the tuple `winreg` returns.
 * `KeyInfo(number_of_subkeys, number_of_values, last_modified_win_timestamp)` - from `key_info()`
 * `TypedValue(data, reg_type)` - from `get_value_ex()`
 * `RegValue(name, data, reg_type)` - yielded by `values()`
+* `RawValue(name, data, reg_type)` - yielded by `RawKey.values()`, data as stored bytes
+* `RawSubkey(name, last_modified_win_timestamp)` - yielded by `RawKey.subkeys()`
 
 ### Exported Constants
 
@@ -284,6 +294,9 @@ range validation for REG_DWORD (0..4294967295) and REG_QWORD (0..2**64-1).
 * `tests/test_walks.py` - the recursive walkers and the streaming JSON writer:
   output identical to `json.dumps`, handles released per level, the registry
   read only while the output is written.
+* `tests/test_raw.py` - the raw reader over `tests/fake_native.py`, which
+  answers in the byte layouts of `ntdll`; `tests/test_raw_windows.py` checks the
+  same promises on the real registry.
 * `tests/test_remote.py` - every operation on a `--computer` registry goes
   through the remote connection.
 * `tests/test_packaging.py` - the sdist allowlist and the wheel's package data.

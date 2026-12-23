@@ -5,6 +5,14 @@ the [Keep a Changelog](https://keepachangelog.com/) format.
 
 ## [Unreleased]
 
+### Added
+
+- `open_raw_key` and `RawKey`: read the live Windows registry with the exact stored bytes, types and
+  names, as the records `RawValue` and `RawSubkey`. `Registry.values()` decodes as `winreg` does, which
+  returns random bytes for a `REG_DWORD` stored too short and cuts text and value names at a NUL.
+- `RegistryKeyAccessDeniedError`, `RegistryNativeError` and `RegistryPlatformError`, raised by the raw
+  reader.
+
 ## [3.4.1] - 2026-12-02
 
 ### Fixed
