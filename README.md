@@ -30,6 +30,7 @@ simulated registry so tests and code run everywhere.
 - SID enumeration and username resolution
 - Save/load registry subtrees to/from files
 - Raw reader for the exact stored bytes, types and names (Windows)
+- Reader for registry hive files, on every system, also for damaged ones
 - WOW64 32/64-bit registry view support
 - Registry reflection control
 - Cross-platform via `fake_winreg` on Linux/macOS
@@ -827,6 +828,56 @@ with open_raw_key("HKLM/SOFTWARE") as key:
   (`RegistryKeyAccessDeniedError`), one deleted meanwhile (`RegistryKeyNotFoundError`), and the few
   performance keys below `Perflib` that Windows generates and does not store (`RegistryNativeError`).
 - The 32-bit view flag `KEY_WOW64_32KEY` is refused: read the `WOW6432Node` key instead.
+
+---
+
+### Reading Hive Files (every system)
+
+Windows keeps the registry in hive files: `SOFTWARE` and `SYSTEM` below `Windows\System32\config`,
+`NTUSER.DAT` in each user's folder, and whatever `reg save` writes. `open_hive` reads such a file with the
+exact stored bytes, types and names, on Linux and macOS too, from a backup or the disk of a machine that is
+switched off. It never writes.
+
+```python
+from lib_registry import open_hive
+
+with open_hive("/opt/backup/SOFTWARE") as hive:
+    print(hive.needs_recovery)
+    with hive.root.open_subkey("Microsoft\\Windows NT\\CurrentVersion") as key:
+        for value in key.values():
+            print(value.name, value.reg_type, value.data.hex())
+```
+
+`hive.root` and every key below it are `HiveKey` objects with the methods and records of `RawKey`:
+`info()`, `subkeys()`, `values()`, `open_subkey(name)` and `close()`. So the same walk reads the live
+registry and a file. `HiveKey.path` starts below the root of the hive, because the file does not say where
+Windows mounts it.
+
+**Damaged files.** Nothing in the file is trusted; every offset, size and count is checked. By default the
+first damaged record raises `RegistryHiveDamagedError`, whose `offset` is the place in the file. Pass
+`on_damage` to have each one reported and to go on with the rest:
+
+```python
+damage = []
+with open_hive("/opt/backup/NTUSER.DAT", on_damage=damage.append) as hive:
+    names = [value.name for value in hive.root.values()]
+for error in damage:
+    print(error)
+```
+
+`open_subkey` always raises. `RegistryHiveDamagedError` is a `RegistryKeyError` as well, so a walk that
+catches that per key handles both readers.
+
+- **Changes not yet in the file:** Windows writes changes to transaction logs first (`.LOG1` and `.LOG2`
+  beside the hive). `needs_recovery` is `True` when the last write to the hive did not finish. The reader
+  does not read the logs, so the newest changes are then missing.
+- Windows refuses to open a hive it is using, with a `PermissionError`. Save a copy as an administrator with
+  `reg save HKLM\SOFTWARE C:\temp\SOFTWARE`.
+- Hives of Windows NT 4.0 and later are read (format 1.3 to 1.6). Anything else raises `RegistryHiveError`.
+- The performance keys Windows generates are refused with `RegistryNativeError`, as in the live registry.
+- Use one open hive from one thread at a time. Memory does not grow with the file.
+
+The reader follows the format description by Maxim Suhanov, <https://github.com/msuhanov/regf>.
 
 ---
 

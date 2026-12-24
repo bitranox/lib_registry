@@ -5,6 +5,14 @@ the [Keep a Changelog](https://keepachangelog.com/) format.
 
 ## [Unreleased]
 
+### Added
+
+- `open_hive`, `Hive` and `HiveKey`: read a registry hive file (`SOFTWARE`, `NTUSER.DAT`, a file made by
+  `reg save`) on every system, with the exact stored bytes, types and names, as the records `open_raw_key`
+  gives for the live registry. Damage raises, or is reported and skipped with `on_damage`.
+  `Hive.needs_recovery` tells when the last write to the file did not finish; transaction logs are not read.
+- `RegistryHiveError` and `RegistryHiveDamagedError`, raised by the hive reader.
+
 ## [3.5.0] - 2026-12-24
 
 ### Added

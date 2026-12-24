@@ -11,6 +11,8 @@ Complete
 * src/lib_registry/registry.py (the `Registry` class)
 * src/lib_registry/raw.py (the raw reader)
 * src/lib_registry/_ntapi.py (native Windows calls of the raw reader)
+* src/lib_registry/hive.py (the hive file reader)
+* src/lib_registry/_regf.py (the records of a hive file)
 * src/lib_registry/exceptions.py (exception hierarchy)
 * src/lib_registry/records.py (`NamedTuple` records)
 * src/lib_registry/_helpers.py (key-path helpers)
@@ -45,6 +47,11 @@ cross-platform development experience.
   bytes, types and names of the live Windows registry, which `winreg` does not
   give. `_ntapi.py` holds the `ntdll` calls behind the `NativeRegistry`
   protocol, so `raw.py` runs on every platform against a fake.
+* `hive.py` holds the hive file reader (`open_hive`, `Hive`, `HiveKey`), which
+  gives the same records for a file, on every platform. `_regf.py` reads and
+  checks one record at a time. The file is read in blocks, not mapped into
+  memory: a disk error under a mapping ends the process. A listed subkey must
+  name its parent, so a damaged file cannot send a walk in circles.
 * `exceptions.py` holds the exception hierarchy, `records.py` the `NamedTuple`
   records, `_helpers.py` the key-path helpers (including `normalize_separators`
   for forward-slash support).
@@ -68,7 +75,8 @@ each layer importing only from those below it):
 ```
 cli.py (and __main__.py)
 _cli_helpers.py
-registry.py | raw.py
+registry.py | raw.py | hive.py
+_regf.py
 _helpers.py
 records.py
 exceptions.py | _winreg_setup.py | _ntapi.py   -> winreg / fake_winreg / ntdll
@@ -119,7 +127,9 @@ exceptions.py | _winreg_setup.py | _ntapi.py   -> winreg / fake_winreg / ntdll
   `RegistryValueWriteError` (chains root cause via `from exc`),
   `RegistryHKeyError`, `RegistryNetworkConnectionError`; from the raw reader
   `RegistryKeyAccessDeniedError`, `RegistryPlatformError` and
-  `RegistryNativeError` (carries the `ntstatus`)
+  `RegistryNativeError` (carries the `ntstatus`); from the hive file reader
+  `RegistryHiveError` and `RegistryHiveDamagedError` (carries the `offset`, and
+  is a `RegistryKeyError` too)
 * **Location:** src/lib_registry/exceptions.py
 
 ### Helper Functions
@@ -159,8 +169,8 @@ compares like the tuple `winreg` returns.
 * `KeyInfo(number_of_subkeys, number_of_values, last_modified_win_timestamp)` - from `key_info()`
 * `TypedValue(data, reg_type)` - from `get_value_ex()`
 * `RegValue(name, data, reg_type)` - yielded by `values()`
-* `RawValue(name, data, reg_type)` - yielded by `RawKey.values()`, data as stored bytes
-* `RawSubkey(name, last_modified_win_timestamp)` - yielded by `RawKey.subkeys()`
+* `RawValue(name, data, reg_type)` - yielded by `RawKey.values()` and `HiveKey.values()`, data as stored bytes
+* `RawSubkey(name, last_modified_win_timestamp)` - yielded by `RawKey.subkeys()` and `HiveKey.subkeys()`
 
 ### Exported Constants
 
@@ -296,7 +306,10 @@ range validation for REG_DWORD (0..4294967295) and REG_QWORD (0..2**64-1).
   read only while the output is written.
 * `tests/test_raw.py` - the raw reader over `tests/fake_native.py`, which
   answers in the byte layouts of `ntdll`; `tests/test_raw_windows.py` checks the
-  same promises on the real registry.
+  same promises on the real registry, and that a key saved with `reg save` reads
+  the same from the file as live.
+* `tests/test_hive.py` - the hive file reader over files `tests/hive_builder.py`
+  writes byte by byte, most of them damaged on purpose.
 * `tests/test_remote.py` - every operation on a `--computer` registry goes
   through the remote connection.
 * `tests/test_packaging.py` - the sdist allowlist and the wheel's package data.

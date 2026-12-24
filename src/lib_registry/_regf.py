@@ -39,6 +39,9 @@ _KEY_IS_PREDEFINED_HANDLE = 0x40
 #: signature, length of the name, size of the data, data or its offset, type, flags
 _VALUE = struct.Struct("<2sHIIIH2x")
 _VALUE_NAME_IS_LATIN = 0x1
+#: The length of a name, and the count of a list of subkeys, are 16-bit numbers.
+_LONGEST_NAME = 0xFFFF
+_LONGEST_LIST = _LIST_HEADER.size + 8 * 0xFFFF
 _DATA_IS_INLINE = 0x80000000
 _MAX_INLINE = 4
 #: signature, number of segments, segment list
@@ -85,6 +88,7 @@ class HiveFile:
 
     Attributes:
         root: The offset of the root key.
+        size: The size of the file up to the end of its records.
         needs_recovery: Whether the last write to the file did not finish, so that its transaction
             logs hold changes it lacks.
     """
@@ -117,7 +121,7 @@ class HiveFile:
         self.root = int(root)
         self.needs_recovery = first != second or _OFFSET.unpack_from(header, _CHECKSUM_AT)[0] != _checksum(header)
         self._minor = int(minor)
-        self._end = min(_BASE + int(data_size), os.fstat(self._file.fileno()).st_size)
+        self.size = min(_BASE + int(data_size), os.fstat(self._file.fileno()).st_size)
 
     def close(self) -> None:
         """Close the file; closing it again does nothing."""
@@ -126,7 +130,7 @@ class HiveFile:
 
     def key(self, offset: int) -> KeyNode:
         """Read the key record at *offset*."""
-        cell = self._cell(offset, at_least=_KEY.size, what="key")
+        cell = self._cell(offset, at_least=_KEY.size, at_most=_KEY.size + _LONGEST_NAME, what="key")
         signature, flags, written, _, parent, subkeys, _, subkey_list, _, values, value_list, name_size = _KEY.unpack_from(cell)
         if signature != b"nk":
             raise damaged(offset, "a key was expected")
@@ -135,7 +139,7 @@ class HiveFile:
 
     def value(self, offset: int) -> RawValue:
         """Read the value record at *offset* with its data."""
-        cell = self._cell(offset, at_least=_VALUE.size, what="value")
+        cell = self._cell(offset, at_least=_VALUE.size, at_most=_VALUE.size + _LONGEST_NAME, what="value")
         signature, name_size, size, where, reg_type, flags = _VALUE.unpack_from(cell)
         if signature != b"vk":
             raise damaged(offset, "a value was expected")
@@ -151,7 +155,7 @@ class HiveFile:
         """Return where the values of a key are; fewer than it counts when the list is too short."""
         if not node.values:
             return ()
-        cell = self._cell(node.value_list, what="list of values")
+        cell = self._cell(node.value_list, at_least=_OFFSET.size, at_most=_OFFSET.size * node.values, what="list of values")
         return struct.unpack_from(f"<{min(node.values, len(cell) // _OFFSET.size)}I", cell)
 
     def subkey_lists(self, node: KeyNode) -> tuple[int, ...]:
@@ -170,7 +174,7 @@ class HiveFile:
 
     def _list(self, offset: int) -> tuple[bytes, tuple[int, ...]]:
         """Read a list of subkeys: its kind and the offsets it holds."""
-        cell = self._cell(offset, at_least=_LIST_HEADER.size, what="list of subkeys")
+        cell = self._cell(offset, at_least=_LIST_HEADER.size, at_most=_LONGEST_LIST, what="list of subkeys")
         signature, count = _LIST_HEADER.unpack_from(cell)
         words = _WORDS_PER_ENTRY.get(signature)
         if words is None:
@@ -182,35 +186,40 @@ class HiveFile:
     def _data(self, offset: int, size: int, *, value_offset: int) -> bytes:
         if not size:
             return b""
-        if size > self._end:
+        if size > self.size:
             # Checked first, so that a wrong size cannot make the reader ask for gigabytes.
             raise damaged(value_offset, f"a value of {size} bytes is larger than the file")
         if size > _SEGMENT and self._minor >= _BIG_DATA_FROM_MINOR:
             return self._big_data(offset, size)
-        return self._cell(offset, at_least=size, what="data of a value")[:size]
+        return self._cell(offset, at_least=size, at_most=size, what="data of a value")
 
     def _big_data(self, offset: int, size: int) -> bytes:
-        signature, count, list_offset = _BIG_DATA.unpack_from(self._cell(offset, at_least=_BIG_DATA.size, what="large value"))
+        signature, count, list_offset = _BIG_DATA.unpack_from(self._cell(offset, at_least=_BIG_DATA.size, at_most=_BIG_DATA.size, what="large value"))
         needed = -(-size // _SEGMENT)
         if signature != b"db" or count != needed:
             raise damaged(offset, f"a large value of {needed} segments was expected")
-        segments = struct.unpack_from(f"<{count}I", self._cell(list_offset, at_least=4 * count, what="list of segments"))
+        segments = struct.unpack_from(f"<{count}I", self._cell(list_offset, at_least=4 * count, at_most=4 * count, what="list of segments"))
         sizes = [_SEGMENT] * (count - 1) + [size - _SEGMENT * (count - 1)]
-        return b"".join(self._cell(segment, at_least=part, what="segment of a large value")[:part] for segment, part in zip(segments, sizes, strict=True))
+        return b"".join(
+            self._cell(segment, at_least=part, at_most=part, what="segment of a large value") for segment, part in zip(segments, sizes, strict=True)
+        )
 
-    def _cell(self, offset: int, *, at_least: int = 0, what: str) -> bytes:
-        """Return the content of the cell at *offset*: the unit every record is stored in."""
+    def _cell(self, offset: int, *, at_least: int, at_most: int, what: str) -> bytes:
+        """Return the first *at_most* bytes of the cell at *offset*: the unit every record is stored in.
+
+        A damaged cell can claim the whole file, so no more is read than the record can use.
+        """
         start = _BASE + offset
-        if offset % 8 or start + _CELL_SIZE.size > self._end:
+        if offset % 8 or start + _CELL_SIZE.size > self.size:
             raise damaged(offset, f"a {what} is outside the file")
         size = -_CELL_SIZE.unpack(self._bytes(start, _CELL_SIZE.size))[0]
         if size <= 0:
             raise damaged(offset, f"the place of a {what} is marked as free")
-        if start + size > self._end:
+        if start + size > self.size:
             raise damaged(offset, f"a {what} reaches beyond the end of the file")
-        if size - _CELL_SIZE.size < at_least:
+        if size % 8 or size - _CELL_SIZE.size < at_least:
             raise damaged(offset, f"a {what} is cut short")
-        return self._bytes(start + _CELL_SIZE.size, size - _CELL_SIZE.size)
+        return self._bytes(start + _CELL_SIZE.size, min(at_most, size - _CELL_SIZE.size))
 
     def _bytes(self, start: int, size: int) -> bytes:
         number, inside = divmod(start, _BLOCK)

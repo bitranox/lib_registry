@@ -1,11 +1,15 @@
 """The hive file reader, over hive files the builder writes; ``test_hive_windows.py`` uses real ones."""
 
 import contextlib
+import errno
+import io
+import os
 import pickle
 import random
 import tracemalloc
 from collections.abc import Callable
 from pathlib import Path
+from typing import BinaryIO
 
 import pytest
 from hive_builder import BASE, NOWHERE, HiveBuilder, HiveImage, K, V
@@ -227,25 +231,41 @@ def damage_value_wide_name_cut(image: HiveImage) -> None:
     image.put(image.values["", "two"] + 16, "<H", 0)
 
 
+def damage_value_larger_than_file(image: HiveImage) -> None:
+    image.put(image.values["", "two"] + 4, "<I", 0x7FFFFFFF)
+
+
+def damage_value_cell_beyond_end(image: HiveImage) -> None:
+    image.put(image.values["", "two"] - 4, "<i", -0x10000)
+
+
+def damage_value_offset_not_aligned(image: HiveImage) -> None:
+    value_list = BASE + image.get(image.keys[""] + 40) + 4
+    image.put(value_list + 4, "<I", image.get(value_list + 4) + 4)
+
+
 @pytest.mark.parametrize(
-    "damage",
+    ("damage", "reason"),
     [
-        damage_value_signature,
-        damage_value_offset,
-        damage_value_size,
-        damage_value_inline_size,
-        damage_value_name_length,
-        damage_value_cell_freed,
-        damage_value_wide_name_cut,
+        (damage_value_signature, "a value was expected"),
+        (damage_value_offset, "outside the file"),
+        (damage_value_offset_not_aligned, "outside the file"),
+        (damage_value_size, "cut short"),
+        (damage_value_larger_than_file, "larger than the file"),
+        (damage_value_inline_size, "cannot hold 5 bytes"),
+        (damage_value_name_length, "a name is cut short"),
+        (damage_value_cell_freed, "marked as free"),
+        (damage_value_cell_beyond_end, "beyond the end"),
+        (damage_value_wide_name_cut, "a name is cut short"),
     ],
 )
-def test_a_damaged_value_is_reported_and_the_others_still_come(save: Save, damage: Callable[[HiveImage], None]) -> None:
+def test_a_damaged_value_is_reported_and_the_others_still_come(save: Save, damage: Callable[[HiveImage], None], reason: str) -> None:
     image = HiveBuilder().build(family())
     damage(image)
     found: list[RegistryHiveDamagedError] = []
     with open_hive(save(image), on_damage=found.append) as hive:
         assert [value.name for value in hive.root.values()] == ["one", "three"]
-    assert len(found) == 1
+    assert [reason in str(error) for error in found] == [True]
 
 
 def test_without_a_callback_damage_is_raised(save: Save) -> None:
@@ -339,14 +359,24 @@ def test_one_damaged_part_of_a_split_subkey_list_leaves_the_others(save: Save) -
     assert len(found) == 1
 
 
-@pytest.mark.parametrize("change", ["fewer segments", "segment too short", "larger than the file"])
-def test_a_damaged_large_value_is_reported(save: Save, change: str) -> None:
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ("fewer segments", "3 segments was expected"),
+        ("other record", "3 segments was expected"),
+        ("segment too short", "segment of a large value is cut short"),
+        ("larger than the file", "larger than the file"),
+    ],
+)
+def test_a_damaged_large_value_is_reported(save: Save, change: str, reason: str) -> None:
     image = HiveBuilder().build(K("ROOT", [V("big", bytes(40_000)), V("next")]))
     value = image.values["", "big"]
     big_data = BASE + image.get(value + 8) + 4
     segment = BASE + image.get(BASE + image.get(big_data + 4) + 4) + 4
     if change == "fewer segments":
         image.put(big_data + 2, "<H", 2)
+    elif change == "other record":
+        image.put(big_data, "<2s", b"xx")
     elif change == "segment too short":
         image.put(segment - 4, "<i", -16)
     else:
@@ -354,7 +384,7 @@ def test_a_damaged_large_value_is_reported(save: Save, change: str) -> None:
     found: list[RegistryHiveDamagedError] = []
     with open_hive(save(image), on_damage=found.append) as hive:
         assert [value.name for value in hive.root.values()] == ["next"]
-    assert len(found) == 1
+    assert [reason in str(error) for error in found] == [True]
 
 
 def test_a_hive_cut_short_gives_what_is_left(save: Save) -> None:
@@ -406,6 +436,138 @@ def test_random_damage_never_hangs_or_raises_anything_else(save: Save, seed: int
             kept.append(walk_past_damage(hive.root))
     assert max(kept) <= 61
     assert sum(kept) > 40 * 30
+
+
+@pytest.mark.parametrize("name", ["", "alpha\\inner", "\\"])
+def test_a_stored_key_name_windows_cannot_have_is_damage(save: Save, name: str) -> None:
+    # Opened by its listed name, such a key would lead to another one.
+    root = K("ROOT", subkeys=[K("alpha", subkeys=[K("inner")]), K(name)])
+    found: list[RegistryHiveDamagedError] = []
+    with open_hive(save(HiveBuilder().build(root)), on_damage=found.append) as hive:
+        assert [subkey.name for subkey in hive.root.subkeys()] == ["alpha"]
+    assert len(found) == 1
+
+
+@pytest.mark.parametrize("size", [-4, -8, -12])
+def test_a_value_list_without_room_for_its_values_is_reported(save: Save, size: int) -> None:
+    image = HiveBuilder().build(family())
+    image.put(BASE + image.get(image.keys[""] + 40), "<i", size)
+    found: list[RegistryHiveDamagedError] = []
+    with open_hive(save(image), on_damage=found.append) as hive:
+        assert len(list(hive.root.values())) == (1 if size == -8 else 0)
+    assert len(found) == 1
+
+
+def test_a_record_in_a_huge_cell_costs_only_its_own_size(save: Save) -> None:
+    image = HiveBuilder().build(K("ROOT", [V("small", b"12345678"), V("filler", bytes(4_000_000))]))
+    # The cell of the record, and that of its data, now claim the rest of the file.
+    data = BASE + image.get(image.values["", "small"] + 8)
+    for cell in (image.values["", "small"] - 4, data):
+        image.put(cell, "<i", -((len(image.data) - cell) // 8 * 8))
+    with open_hive(save(image)) as hive:
+        values = hive.root.values()
+        tracemalloc.start()
+        try:
+            first = next(values)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+    assert first == RawValue("small", b"12345678", 3)
+    assert peak < 1_000_000
+
+
+def test_values_that_share_their_data_cannot_multiply_the_file(save: Save) -> None:
+    size = 200_000
+    image = HiveBuilder().build(K("ROOT", [V("big", bytes(size)), *(V(f"v{number}", b"12345678") for number in range(50))]))
+    where = image.get(image.values["", "big"] + 8)
+    for number in range(50):
+        image.put(image.values["", f"v{number}"] + 4, "<II", size, where)
+    found: list[RegistryHiveDamagedError] = []
+    with open_hive(save(image), on_damage=found.append) as hive:
+        read = sum(len(value.data) for value in hive.root.values())
+    assert read <= len(image.data)
+    assert len(found) == 1
+
+
+@pytest.fixture
+def opened(monkeypatch: pytest.MonkeyPatch) -> list[BinaryIO]:
+    """Every file opened from here on, to see whether it is closed again."""
+    files: list[BinaryIO] = []
+
+    class DiskPath:
+        def __init__(self, path: Path) -> None:
+            self.path = path
+
+        def open(self, mode: str) -> BinaryIO:
+            assert mode == "rb"
+            files.append(FailingDisk(self.path))
+            return files[-1]
+
+    monkeypatch.setattr("lib_registry._regf.Path", DiskPath)
+    return files
+
+
+class FailingDisk(io.BufferedReader):
+    """A file on a disk that can no longer be read behind the first 128 KiB."""
+
+    def __init__(self, path: Path) -> None:
+        super().__init__(io.FileIO(path))
+
+    def read(self, size: int | None = -1, /) -> bytes:
+        if self.tell() >= 128 * 1024:
+            raise OSError(errno.EIO, "Input/output error")
+        return super().read(size)
+
+
+def test_a_disk_error_is_damage_and_names_its_cause(save: Save, opened: list[BinaryIO]) -> None:
+    path = save(HiveBuilder().build(K("ROOT", [V("near", b"12345678")], [K("far", [V("filler", bytes(200_000))])])))
+    found: list[RegistryHiveDamagedError] = []
+    with open_hive(path, on_damage=found.append) as hive:
+        assert [value.name for value in hive.root.values()] == ["near"]
+        assert list(hive.root.subkeys()) == []
+    assert opened[0].closed
+    assert ["cannot be read" in str(error) for error in found] == [True]
+    assert isinstance(found[0].__cause__, OSError)
+
+
+def test_a_refused_file_is_closed_again(save: Save, opened: list[BinaryIO]) -> None:
+    no_hive = HiveImage(bytearray(8192))
+    no_root = HiveBuilder().build(family())
+    no_root.put(no_root.keys[""], "<2s", b"xx")
+    for image in (no_hive, no_root):
+        with pytest.raises(RegistryHiveError):
+            open_hive(save(image))
+    assert [file.closed for file in opened] == [True, True]
+
+
+def test_a_file_cut_short_while_it_is_open_is_damage(save: Save) -> None:
+    path = save(HiveBuilder().build(K("ROOT", [V("big", bytes(400_000))])))
+    with open_hive(path) as hive:
+        os.truncate(path, 300_000)
+        with pytest.raises(RegistryHiveDamagedError, match="ends early"):
+            list(hive.root.values())
+
+
+def test_what_lies_behind_the_stated_size_is_not_read(save: Save) -> None:
+    # Windows leaves old records behind the end of a hive that became smaller.
+    image = HiveBuilder().build(K("ROOT", subkeys=[K("inside")]))
+    old = len(image.data) - BASE
+    image.data += bytes(4096)
+    cell = image.keys["inside"] - 4
+    image.data[BASE + old : BASE + old + 88] = image.data[cell : cell + 88]
+    image.put(image.lists[""] + 4, "<I", old)
+    with open_hive(save(image)) as hive, pytest.raises(RegistryHiveDamagedError, match="outside the file"):
+        list(hive.root.subkeys())
+
+
+@pytest.mark.parametrize("wanted", [0, 0xFFFFFFFF])
+def test_the_two_checksums_windows_never_stores_are_replaced(save: Save, wanted: int) -> None:
+    image = HiveBuilder().build(family())
+    checksum = image.get(508)
+    image.put(200, "<I", checksum ^ wanted)
+    image.put(508, "<I", {0: 1, 0xFFFFFFFF: 0xFFFFFFFE}[wanted])
+    with open_hive(save(image)) as hive:
+        assert hive.needs_recovery is False
 
 
 def peak_of_listing(path: Path) -> int:

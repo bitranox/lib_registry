@@ -72,14 +72,24 @@ class HiveKey:
                 without *on_damage*.
             RegistryHandleInvalidError: If the hive is closed.
         """
-        offsets = self._attempt(lambda: self._file.value_offsets(self._node), self._on_damage) or ()
-        if offsets and len(offsets) != self._node.values:
+        offsets = self._attempt(lambda: self._file.value_offsets(self._node), self._on_damage)
+        if offsets is None:
+            return
+        if len(offsets) != self._node.values:
             self._on_damage(self._damage(f"the key counts {self._node.values} values, its list has room for {len(offsets)}"))
         seen: set[int] = set()
+        data_read = 0
         for offset in offsets:
             value = self._attempt(partial(self._value, offset, seen), self._on_damage)
-            if value is not None:
-                yield value
+            if value is None:
+                continue
+            data_read += len(value.data)
+            if data_read > self._file.size:
+                # Only values that share their data get here. Without this limit a small file could
+                # make a listing run for days.
+                self._on_damage(self._damage("the values hold more data than the file"))
+                return
+            yield value
 
     def open_subkey(self, name: str) -> "HiveKey":
         r"""Open a subkey by the exact name ``subkeys()`` gave, or by a ``\``-separated path below this key.
@@ -186,6 +196,9 @@ class HiveKey:
         # What the root names means nothing.
         if node.parent != self._node.offset or offset == self._file.root:
             raise damaged(offset, "a listed subkey belongs to another key")
+        # Windows cannot store such a name, and opening it as a path would lead to another key.
+        if not node.name or "\\" in node.name:
+            raise damaged(offset, "a subkey has an impossible name")
         return node
 
     def _value(self, offset: int, seen: set[int]) -> RawValue:
