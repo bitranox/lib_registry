@@ -36,7 +36,7 @@ _MAX_DEPTH = 512
 #: How often a walk may read the size of the file. Once is all an intact one needs; the rest is for
 #: a damaged file whose records share a few others, so that it still gives all it holds.
 _READINGS_PER_WALK = 4
-_LONGEST_PATH_SHOWN = 600
+_LONGEST_PATH_SHOWN = 300
 
 
 class _Session:
@@ -281,7 +281,7 @@ class HiveKey:
 
     def _subkey_offsets(self, listing: _Listing) -> Iterator[int]:
         node = self._node
-        if not node.subkeys and not self._has_forgotten_subkeys():
+        if not node.subkeys and not (listing.attempt(self._has_forgotten_subkeys) and listing.is_allowed(node)):
             return
         if self.path.count("\\") >= _MAX_DEPTH - 1:
             listing.report(node.offset, f"keys are nested deeper than {_MAX_DEPTH} levels")
@@ -299,6 +299,9 @@ class HiveKey:
             seen = _Places()
             for list_offset in offsets:
                 part = listing.attempt(partial(self._part_of_list, list_offset, seen))
+                # Parts that yield nothing cost a reading too.
+                if not listing.is_allowed(node):
+                    return
                 if part is None:
                     is_intact = False
                     continue
@@ -413,11 +416,10 @@ def _raise(error: RegistryHiveDamagedError) -> None:
 
 
 def _located(error: RegistryHiveDamagedError, path: str) -> RegistryHiveDamagedError:
-    shown = printable(path)
-    if len(shown) > _LONGEST_PATH_SHOWN:
+    if len(path) > _LONGEST_PATH_SHOWN:
         # A stored name can have 65535 characters, and a caller may keep every error.
-        shown = f"{shown[: _LONGEST_PATH_SHOWN // 2]}...{shown[-_LONGEST_PATH_SHOWN // 2 :]}"
-    where = f"registry key {shown}" if path else "the root key"
+        path = f"{path[: _LONGEST_PATH_SHOWN // 2]}...{path[-_LONGEST_PATH_SHOWN // 2 :]}"
+    where = f"registry key {printable(path)}" if path else "the root key"
     located = RegistryHiveDamagedError(f"the registry hive is damaged in {where}: {error}", offset=error.offset)
     located.__cause__ = error.__cause__
     return located

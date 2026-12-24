@@ -28,6 +28,7 @@ from lib_registry import (
     RegistryNativeError,
     open_hive,
 )
+from lib_registry._helpers import printable
 from lib_registry._regf import HiveFile
 
 pytestmark = pytest.mark.os_agnostic
@@ -45,6 +46,8 @@ VALUES = [
     V("unknown type", b"\x00\xff", 0xFFFF0012),
 ]
 Save = Callable[[HiveImage], Path]
+#: More than the longest list of subkeys needs.
+LONGEST_LIST_CELL = 524_296
 
 
 @pytest.fixture
@@ -591,7 +594,29 @@ def overlapping_lists_of_subkeys() -> HiveImage:
     return cells.image(cells.key(subkeys=(5, index)))
 
 
-@pytest.mark.parametrize("build", [broken_values_sharing_a_large_one, values_with_overlapping_names, overlapping_lists_of_subkeys])
+def parts_without_entries(signature: bytes) -> HiveImage:
+    """A split list whose parts claim the longest cell and yield no subkey at all."""
+    cells = RawCells()
+    first = len(cells.data)
+    for _ in range(1000):
+        cells.data += struct.pack("<i2sH", -LONGEST_LIST_CELL, signature, 0)
+    cells.data += bytes(LONGEST_LIST_CELL)
+    index = cells.leaf(*(first + 8 * number for number in range(1000)), kind=b"ri")
+    return cells.image(cells.key(subkeys=(5, index)))
+
+
+def broken_parts() -> HiveImage:
+    return parts_without_entries(b"xx")
+
+
+def empty_parts() -> HiveImage:
+    return parts_without_entries(b"li")
+
+
+ATTACKS = [broken_values_sharing_a_large_one, values_with_overlapping_names, overlapping_lists_of_subkeys, broken_parts, empty_parts]
+
+
+@pytest.mark.parametrize("build", ATTACKS)
 def test_overlapping_records_cost_about_one_reading_of_the_file(save: Save, monkeypatch: pytest.MonkeyPatch, build: Callable[[], HiveImage]) -> None:
     image = build()
     found: list[RegistryHiveDamagedError] = []
@@ -604,6 +629,72 @@ def test_overlapping_records_cost_about_one_reading_of_the_file(save: Save, monk
     assert sum(read) < 2.5 * len(image.data)
     assert ["more than the file holds" in str(error) for error in found].count(True) == 1
     assert "more than the file holds" in str(found[-1])
+
+
+def test_looking_for_forgotten_subkeys_counts_as_work_too(save: Save, monkeypatch: pytest.MonkeyPatch) -> None:
+    cells = RawCells()
+    empty_list = cells.add(struct.pack("<2sH", b"li", 0) + bytes(LONGEST_LIST_CELL))
+    root = cells.key()
+    keys = [cells.key(f"k{number}", parent=root, subkeys=(0, empty_list)) for number in range(100)]
+    cells.put(root + 4 + 20, "<I", len(keys))
+    cells.put(root + 4 + 28, "<I", cells.leaf(*keys))
+    image = cells.image(root)
+    found: list[RegistryHiveDamagedError] = []
+    with open_hive(save(image), on_damage=found.append) as hive:
+        read = bytes_read(monkeypatch)
+        for subkey in hive.root.subkeys():
+            assert list(hive.root.open_subkey(subkey.name).subkeys()) == []
+    assert sum(read) < 6 * len(image.data)
+    assert "the keys share" in str(found[-1])
+
+
+def test_a_damage_message_never_escapes_a_whole_long_name(save: Save, monkeypatch: pytest.MonkeyPatch) -> None:
+    lengths: list[int] = []
+
+    def recording(path: str) -> str:
+        lengths.append(len(path))
+        return printable(path)
+
+    name = "x" * 60_000
+    image = HiveBuilder().build(K("ROOT", subkeys=[K(name, [V("v")])]))
+    image.put(image.values[name, "v"], "<2s", b"xx")
+    found: list[RegistryHiveDamagedError] = []
+    with open_hive(save(image), on_damage=found.append) as hive:
+        key = hive.root.open_subkey(name)
+        monkeypatch.setattr("lib_registry.hive.printable", recording)
+        assert list(key.values()) == []
+    assert len(found) == 1
+    assert max(lengths) <= 1000
+
+
+def test_a_failed_search_raises_the_first_damage_it_met(save: Save) -> None:
+    image = HiveBuilder().build(K("ROOT", subkeys=[K("a"), K("b"), K("c")]))
+    for name in ("a", "c"):
+        image.put(image.keys[name], "<2s", b"xx")
+    with open_hive(save(image)) as hive, pytest.raises(RegistryHiveDamagedError) as caught:
+        hive.root.open_subkey("missing")
+    assert caught.value.offset == image.keys["a"] - 4
+
+
+def test_a_place_outside_the_file_is_called_that_each_time(save: Save) -> None:
+    cells = RawCells()
+    image = cells.image(cells.key(values=(2, cells.offsets(0x10000000, 0x10000000))))
+    found: list[RegistryHiveDamagedError] = []
+    with open_hive(save(image), on_damage=found.append) as hive:
+        assert list(hive.root.values()) == []
+    assert ["outside the file" in str(error) for error in found] == [True, True]
+
+
+def test_a_key_that_claims_a_large_cell_is_read_only_as_far_as_needed(save: Save, monkeypatch: pytest.MonkeyPatch) -> None:
+    cells = RawCells()
+    root = cells.key()
+    cells.add(bytes(1_000_000))
+    cells.put(root, "<i", -1_000_000)
+    path = save(cells.image(root))
+    read = bytes_read(monkeypatch)
+    with open_hive(path) as hive:
+        assert list(hive.root.values()) == []
+    assert 0 < sum(read) < 100_000
 
 
 def test_a_search_among_overlapping_lists_keeps_one_error_not_all(save: Save) -> None:
