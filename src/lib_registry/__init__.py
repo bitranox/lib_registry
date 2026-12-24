@@ -40,6 +40,8 @@ from .exceptions import (
     RegistryConnectionError,
     RegistryError,
     RegistryHandleInvalidError,
+    RegistryHiveDamagedError,
+    RegistryHiveError,
     RegistryHKeyError,
     RegistryKeyAccessDeniedError,
     RegistryKeyCreateError,
@@ -55,6 +57,7 @@ from .exceptions import (
     RegistryValueNotFoundError,
     RegistryValueWriteError,
 )
+from .hive import Hive, HiveKey, open_hive
 from .raw import RawKey, open_raw_key
 from .records import KeyInfo, RawSubkey, RawValue, RegValue, ResolvedKey, TypedValue
 from .registry import Registry
@@ -74,6 +77,8 @@ __all__ = [
     "KEY_WOW64_64KEY",
     "KEY_WRITE",
     # Registry API
+    "Hive",
+    "HiveKey",
     "KeyInfo",
     "RawKey",
     "RawSubkey",
@@ -85,6 +90,8 @@ __all__ = [
     "RegistryError",
     "RegistryHKeyError",
     "RegistryHandleInvalidError",
+    "RegistryHiveDamagedError",
+    "RegistryHiveError",
     "RegistryKeyAccessDeniedError",
     "RegistryKeyCreateError",
     "RegistryKeyDeleteError",
@@ -109,6 +116,7 @@ __all__ = [
     "l_hive_names",
     "main_key_hashed_by_name",
     "normalize_separators",
+    "open_hive",
     "open_raw_key",
     "print_info",
     "reg_type_names_hashed_by_int",

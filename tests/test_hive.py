@@ -1,0 +1,430 @@
+"""The hive file reader, over hive files the builder writes; ``test_hive_windows.py`` uses real ones."""
+
+import contextlib
+import pickle
+import random
+import tracemalloc
+from collections.abc import Callable
+from pathlib import Path
+
+import pytest
+from hive_builder import BASE, NOWHERE, HiveBuilder, HiveImage, K, V
+
+from lib_registry import (
+    HiveKey,
+    KeyInfo,
+    RawSubkey,
+    RawValue,
+    RegistryHandleInvalidError,
+    RegistryHiveDamagedError,
+    RegistryHiveError,
+    RegistryKeyError,
+    RegistryKeyNotFoundError,
+    RegistryNativeError,
+    open_hive,
+)
+
+pytestmark = pytest.mark.os_agnostic
+
+VALUES = [
+    V("", b"a\0\0\0", 1),
+    V("short dword", b"\x01\x02", 4),
+    V("four", b"\x01\x02\x03\x04", 4),
+    V("inner nul", "abc\0hidden\0".encode("utf-16-le"), 1),
+    V("odd length", b"a\0b\0c\0x", 1),
+    V("no data", b"", 3),
+    V("nul\0name", b"\0\0", 1),
+    V("Gr\u00f6\u00dfe", b"latin", 3),
+    V("\u4e2d\ud800x", b"wide", 3),
+    V("unknown type", b"\x00\xff", 0xFFFF0012),
+]
+Save = Callable[[HiveImage], Path]
+
+
+@pytest.fixture
+def save(tmp_path: Path) -> Save:
+    def write(image: HiveImage) -> Path:
+        path = tmp_path / "test.hiv"
+        path.write_bytes(image.data)
+        return path
+
+    return write
+
+
+def family() -> K:
+    """A root with three keys; the middle one has a value and a subkey of its own."""
+    middle = K("bravo", [V("v", b"12345678")], [K("inner")], written=77)
+    return K("ROOT", [V("one", b"1"), V("two", b"22222222"), V("three", b"3")], [K("alpha"), middle, K("charlie")], written=5)
+
+
+def walk(key: HiveKey) -> dict[str, list[str]]:
+    """Every key below *key* with the names of its values, opened one listed name at a time."""
+    found = {key.path: [value.name for value in key.values()]}
+    for subkey in key.subkeys():
+        with key.open_subkey(subkey.name) as child:
+            found |= walk(child)
+    return found
+
+
+def test_values_come_back_byte_for_byte_with_their_type_and_full_name(save: Save) -> None:
+    with open_hive(save(HiveBuilder().build(K("ROOT", VALUES)))) as hive:
+        assert list(hive.root.values()) == [RawValue(value.name, value.data, value.reg_type) for value in VALUES]
+
+
+@pytest.mark.parametrize("size", [5, 16343, 16344, 16345, 2 * 16344, 2 * 16344 + 1, 200_000])
+@pytest.mark.parametrize("minor", [3, 4, 5, 6])
+def test_a_value_of_any_size_is_read_whole(save: Save, minor: int, size: int) -> None:
+    data = (b"db" + bytes(range(251)) * 800)[:size]
+    with open_hive(save(HiveBuilder(minor=minor).build(K("ROOT", [V("big", data)])))) as hive:
+        assert [value.data for value in hive.root.values()] == [data]
+
+
+@pytest.mark.parametrize("index", ["li", "lf", "lh", "ri"])
+def test_subkeys_are_listed_from_every_kind_of_list(save: Save, index: str) -> None:
+    names = ["Alpha", "nul\0key", "\u4e2d\ud800", "delta", "echo"]
+    root = K("ROOT", subkeys=[K(name, written=number) for number, name in enumerate(names)], index=index)
+    with open_hive(save(HiveBuilder().build(root))) as hive:
+        assert list(hive.root.subkeys()) == [RawSubkey(name, number) for number, name in enumerate(names)]
+
+
+def test_info_gives_the_stored_counts_and_the_write_time(save: Save) -> None:
+    with open_hive(save(HiveBuilder().build(family()))) as hive:
+        assert hive.root.info() == KeyInfo(3, 3, 5)
+        assert hive.root.open_subkey("bravo").info() == KeyInfo(1, 1, 77)
+
+
+def test_a_walk_reaches_every_key_and_paths_start_below_the_root(save: Save) -> None:
+    with open_hive(save(HiveBuilder().build(family()))) as hive:
+        assert walk(hive.root) == {"": ["one", "two", "three"], "alpha": [], "bravo": ["v"], "bravo\\inner": [], "charlie": []}
+
+
+def test_a_subkey_is_opened_by_path_and_in_any_case(save: Save) -> None:
+    with open_hive(save(HiveBuilder().build(family()))) as hive:
+        assert hive.root.open_subkey("BRAVO\\Inner").path == "BRAVO\\Inner"
+
+
+def test_the_exact_name_wins_over_one_in_another_case(save: Save) -> None:
+    root = K("ROOT", subkeys=[K("NAME", written=1), K("name", written=2)])
+    with open_hive(save(HiveBuilder().build(root))) as hive:
+        assert hive.root.open_subkey("name").info().last_modified_win_timestamp == 2
+
+
+def test_two_listed_keys_of_one_name_are_each_opened_in_a_walk(save: Save) -> None:
+    root = K("ROOT", subkeys=[K("same", written=1), K("same", written=2)])
+    with open_hive(save(HiveBuilder().build(root))) as hive:
+        opened = [hive.root.open_subkey(subkey.name).info().last_modified_win_timestamp for subkey in hive.root.subkeys()]
+    assert opened == [1, 2]
+
+
+@pytest.mark.parametrize("name", ["missing", "bravo\\missing", "alpha\\inner"])
+def test_a_missing_subkey_is_reported_as_missing(save: Save, name: str) -> None:
+    with open_hive(save(HiveBuilder().build(family()))) as hive, pytest.raises(RegistryKeyNotFoundError, match="not found"):
+        hive.root.open_subkey(name)
+
+
+@pytest.mark.parametrize("name", ["", "bravo\\", "\\bravo"])
+def test_an_empty_subkey_name_is_refused(save: Save, name: str) -> None:
+    with open_hive(save(HiveBuilder().build(family()))) as hive, pytest.raises(RegistryKeyError, match="must not be empty"):
+        hive.root.open_subkey(name)
+
+
+def test_a_key_windows_generates_is_refused_as_in_the_live_registry(save: Save) -> None:
+    root = K("ROOT", subkeys=[K("009", flags=0x40)])
+    with open_hive(save(HiveBuilder().build(root))) as hive, pytest.raises(RegistryNativeError, match="generated by Windows"):
+        hive.root.open_subkey("009")
+
+
+def test_a_closed_hive_refuses_every_read(save: Save) -> None:
+    hive = open_hive(save(HiveBuilder().build(family())))
+    hive.close()
+    hive.close()
+    for read in (lambda: list(hive.root.values()), lambda: list(hive.root.subkeys()), lambda: [hive.root.open_subkey("alpha")]):
+        with pytest.raises(RegistryHandleInvalidError, match="closed"):
+            read()
+
+
+# --- the file as a whole ---------------------------------------------------------------------------
+
+
+def test_a_missing_file_is_an_ordinary_file_error(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError):
+        open_hive(tmp_path / "none.hiv")
+
+
+@pytest.mark.parametrize("content", [b"", b"regf", b"MZ" + bytes(8192), b"regf" + bytes(4000)])
+def test_a_file_that_is_no_hive_is_refused(tmp_path: Path, content: bytes) -> None:
+    path = tmp_path / "other.bin"
+    path.write_bytes(content)
+    with pytest.raises(RegistryHiveError, match="not a registry hive"):
+        open_hive(path)
+
+
+@pytest.mark.parametrize(("major", "minor"), [(1, 2), (1, 7), (2, 5)])
+def test_an_unknown_format_version_is_refused(save: Save, major: int, minor: int) -> None:
+    image = HiveBuilder().build(family())
+    image.put(20, "<II", major, minor)
+    with pytest.raises(RegistryHiveError, match=f"version {major}.{minor}"):
+        open_hive(save(image))
+
+
+@pytest.mark.parametrize("file_type", [1, 2, 6])
+def test_a_transaction_log_is_refused(save: Save, file_type: int) -> None:
+    image = HiveBuilder().build(family())
+    image.put(28, "<I", file_type)
+    with pytest.raises(RegistryHiveError, match="transaction log"):
+        open_hive(save(image))
+
+
+def test_a_hive_written_completely_needs_no_recovery(save: Save) -> None:
+    with open_hive(save(HiveBuilder().build(family()))) as hive:
+        assert hive.needs_recovery is False
+
+
+def test_a_hive_whose_last_write_did_not_finish_says_so(save: Save) -> None:
+    image = HiveBuilder().build(family())
+    image.put(4, "<I", 8)
+    image.seal()
+    with open_hive(save(image)) as hive:
+        assert hive.needs_recovery is True
+
+
+def test_a_header_with_a_wrong_checksum_needs_recovery_too(save: Save) -> None:
+    image = HiveBuilder().build(family())
+    image.put(200, "<I", 1)
+    with open_hive(save(image)) as hive:
+        assert hive.needs_recovery is True
+
+
+# --- damage ----------------------------------------------------------------------------------------
+
+
+def damage_value_signature(image: HiveImage) -> None:
+    image.put(image.values["", "two"], "<2s", b"xx")
+
+
+def damage_value_offset(image: HiveImage) -> None:
+    image.put(image.values["", "two"] + 8, "<I", 0x7FFFFFF8)
+
+
+def damage_value_size(image: HiveImage) -> None:
+    image.put(image.values["", "two"] + 4, "<I", 5000)
+
+
+def damage_value_inline_size(image: HiveImage) -> None:
+    image.put(image.values["", "two"] + 4, "<I", 0x80000005)
+
+
+def damage_value_name_length(image: HiveImage) -> None:
+    image.put(image.values["", "two"] + 2, "<H", 0xFFFF)
+
+
+def damage_value_cell_freed(image: HiveImage) -> None:
+    start = image.values["", "two"] - 4
+    image.put(start, "<i", -image.get(start, "<i"))
+
+
+def damage_value_wide_name_cut(image: HiveImage) -> None:
+    image.put(image.values["", "two"] + 16, "<H", 0)
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        damage_value_signature,
+        damage_value_offset,
+        damage_value_size,
+        damage_value_inline_size,
+        damage_value_name_length,
+        damage_value_cell_freed,
+        damage_value_wide_name_cut,
+    ],
+)
+def test_a_damaged_value_is_reported_and_the_others_still_come(save: Save, damage: Callable[[HiveImage], None]) -> None:
+    image = HiveBuilder().build(family())
+    damage(image)
+    found: list[RegistryHiveDamagedError] = []
+    with open_hive(save(image), on_damage=found.append) as hive:
+        assert [value.name for value in hive.root.values()] == ["one", "three"]
+    assert len(found) == 1
+
+
+def test_without_a_callback_damage_is_raised(save: Save) -> None:
+    image = HiveBuilder().build(family())
+    damage_value_signature(image)
+    with open_hive(save(image)) as hive, pytest.raises(RegistryHiveDamagedError) as caught:
+        list(hive.root.values())
+    assert caught.value.offset == image.values["", "two"] - 4
+    assert f"0x{caught.value.offset:X}" in str(caught.value)
+
+
+def damage_key_signature(image: HiveImage) -> None:
+    image.put(image.keys["bravo"], "<2s", b"xx")
+
+
+def damage_key_name_length(image: HiveImage) -> None:
+    image.put(image.keys["bravo"] + 72, "<H", 0xFFFF)
+
+
+def damage_key_offset(image: HiveImage) -> None:
+    image.put(image.lists[""] + 4 + 8, "<I", NOWHERE)
+
+
+def damage_key_parent(image: HiveImage) -> None:
+    image.put(image.keys["bravo"] + 16, "<I", 0)
+
+
+def damage_key_listed_twice(image: HiveImage) -> None:
+    image.put(image.lists[""] + 4 + 8, "<I", image.get(image.lists[""] + 4))
+
+
+def damage_key_is_the_root(image: HiveImage) -> None:
+    root = image.keys[""] - 4 - BASE
+    image.put(image.lists[""] + 4 + 8, "<I", root)
+    image.put(image.keys[""] + 16, "<I", root)
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [damage_key_signature, damage_key_name_length, damage_key_offset, damage_key_parent, damage_key_listed_twice, damage_key_is_the_root],
+)
+def test_a_damaged_subkey_is_reported_and_the_others_still_come(save: Save, damage: Callable[[HiveImage], None]) -> None:
+    image = HiveBuilder().build(family())
+    damage(image)
+    found: list[RegistryHiveDamagedError] = []
+    with open_hive(save(image), on_damage=found.append) as hive:
+        assert list(walk(hive.root)) == ["", "alpha", "charlie"]
+        assert len(found) == 1
+        assert hive.root.open_subkey("charlie").path == "charlie"
+        with pytest.raises(RegistryHiveDamagedError):
+            hive.root.open_subkey("bravo")
+    assert len(found) == 1
+
+
+def test_a_value_listed_twice_is_reported_and_read_once(save: Save) -> None:
+    image = HiveBuilder().build(family())
+    value_list = BASE + image.get(image.keys[""] + 40) + 4
+    image.put(value_list + 4, "<I", image.get(value_list))
+    found: list[RegistryHiveDamagedError] = []
+    with open_hive(save(image), on_damage=found.append) as hive:
+        assert [value.name for value in hive.root.values()] == ["one", "three"]
+    assert len(found) == 1
+
+
+@pytest.mark.parametrize("count", [2, 4])
+def test_a_subkey_count_that_does_not_fit_its_list_is_reported(save: Save, count: int) -> None:
+    image = HiveBuilder().build(family())
+    image.put(image.keys[""] + 20, "<I", count)
+    found: list[RegistryHiveDamagedError] = []
+    with open_hive(save(image), on_damage=found.append) as hive:
+        assert [subkey.name for subkey in hive.root.subkeys()] == ["alpha", "bravo", "charlie"]
+    assert [str(count) in str(error) for error in found] == [True]
+
+
+def test_a_value_count_beyond_the_list_is_reported_and_the_listed_ones_come(save: Save) -> None:
+    image = HiveBuilder().build(K("ROOT", [V("one"), V("two"), V("three")]))
+    image.put(image.keys[""] + 36, "<I", 0x10000000)
+    found: list[RegistryHiveDamagedError] = []
+    with open_hive(save(image), on_damage=found.append) as hive:
+        assert [value.name for value in hive.root.values()] == ["one", "two", "three"]
+    assert len(found) == 1
+
+
+def test_one_damaged_part_of_a_split_subkey_list_leaves_the_others(save: Save) -> None:
+    root = K("ROOT", subkeys=[K(name) for name in "abcdef"], index="ri")
+    image = HiveBuilder().build(root)
+    image.put(image.lists[""] + 4 + 4, "<I", image.lists[""] - 4 - BASE)
+    found: list[RegistryHiveDamagedError] = []
+    with open_hive(save(image), on_damage=found.append) as hive:
+        assert [subkey.name for subkey in hive.root.subkeys()] == ["a", "b", "e", "f"]
+    assert len(found) == 1
+
+
+@pytest.mark.parametrize("change", ["fewer segments", "segment too short", "larger than the file"])
+def test_a_damaged_large_value_is_reported(save: Save, change: str) -> None:
+    image = HiveBuilder().build(K("ROOT", [V("big", bytes(40_000)), V("next")]))
+    value = image.values["", "big"]
+    big_data = BASE + image.get(value + 8) + 4
+    segment = BASE + image.get(BASE + image.get(big_data + 4) + 4) + 4
+    if change == "fewer segments":
+        image.put(big_data + 2, "<H", 2)
+    elif change == "segment too short":
+        image.put(segment - 4, "<i", -16)
+    else:
+        image.put(value + 4, "<I", 0x7FFFFFFF)
+    found: list[RegistryHiveDamagedError] = []
+    with open_hive(save(image), on_damage=found.append) as hive:
+        assert [value.name for value in hive.root.values()] == ["next"]
+    assert len(found) == 1
+
+
+def test_a_hive_cut_short_gives_what_is_left(save: Save) -> None:
+    image = HiveBuilder().build(K("ROOT", [V("small", b"12345678")], [K("sub")]))
+    image.data = image.data[: image.keys["sub"] + 10]
+    found: list[RegistryHiveDamagedError] = []
+    with open_hive(save(image), on_damage=found.append) as hive:
+        assert [value.name for value in hive.root.values()] == ["small"]
+        assert list(hive.root.subkeys()) == []
+    assert found
+
+
+def test_a_damaged_root_key_is_refused_when_opening(save: Save) -> None:
+    image = HiveBuilder().build(family())
+    image.put(image.keys[""], "<2s", b"xx")
+    with pytest.raises(RegistryHiveDamagedError):
+        open_hive(save(image))
+
+
+def test_a_damage_error_survives_pickling_and_is_a_key_error_and_a_hive_error() -> None:
+    error = RegistryHiveDamagedError("broken", offset=0x1234)
+    copy = pickle.loads(pickle.dumps(error))  # noqa: S301 - its own output
+    assert (type(copy), str(copy), copy.offset) == (RegistryHiveDamagedError, "broken", 0x1234)
+    assert isinstance(error, RegistryKeyError)
+    assert isinstance(error, RegistryHiveError)
+
+
+def walk_past_damage(key: HiveKey) -> int:
+    """Read all that can be read below *key*; return how many keys that were."""
+    list(key.values())
+    keys = 1
+    for subkey in key.subkeys():
+        with contextlib.suppress(RegistryNativeError):
+            keys += walk_past_damage(key.open_subkey(subkey.name))
+    return keys
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_random_damage_never_hangs_or_raises_anything_else(save: Save, seed: int) -> None:
+    pick = random.Random(seed)  # noqa: S311 - damage that is the same in every run
+    children = [K(f"key{number}", [V(f"v{index}", bytes(index * 3)) for index in range(5)], [K("a"), K("b")]) for number in range(20)]
+    clean = HiveBuilder().build(K("ROOT", subkeys=children, index="ri")).data
+    kept: list[int] = []
+    for _ in range(40):
+        image = HiveImage(bytearray(clean))
+        for _ in range(12):
+            image.data[pick.randrange(BASE, len(clean))] = pick.randrange(256)
+        with contextlib.suppress(RegistryHiveDamagedError), open_hive(save(image), on_damage=lambda _: None) as hive:
+            kept.append(walk_past_damage(hive.root))
+    assert max(kept) <= 61
+    assert sum(kept) > 40 * 30
+
+
+def peak_of_listing(path: Path) -> int:
+    with open_hive(path) as hive:
+        tracemalloc.start()
+        try:
+            count = sum(1 for _ in hive.root.values())
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+    assert count
+    return peak
+
+
+def test_memory_does_not_grow_with_the_file(save: Save) -> None:
+    def hive_of(count: int) -> Path:
+        return save(HiveBuilder().build(K("ROOT", [V(f"v{number}", bytes(16_000)) for number in range(count)])))
+
+    peak_of_listing(hive_of(10))
+    small = peak_of_listing(hive_of(700))
+    large = peak_of_listing(hive_of(2100))
+    assert large < small * 1.2

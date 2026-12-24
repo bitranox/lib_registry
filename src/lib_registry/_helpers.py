@@ -217,3 +217,19 @@ def get_value_type_as_string(value_type: int) -> str:
         'REG_SZ'
     """
     return reg_type_names_hashed_by_int[value_type]
+
+
+def printable(path: str) -> str:
+    r"""Return a key path with every character that cannot be printed as its escape.
+
+    Args:
+        path: The path; a key name can hold a NUL or a lone surrogate.
+
+    Returns:
+        Text that is safe in a message or a log line.
+
+    Examples:
+        >>> printable('Software\0hidden')
+        'Software\\x00hidden'
+    """
+    return "".join(char if char.isprintable() else ascii(char)[1:-1] for char in path)

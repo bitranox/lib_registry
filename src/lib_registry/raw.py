@@ -21,7 +21,7 @@ from collections.abc import Callable, Iterator
 from types import TracebackType
 
 from . import _ntapi
-from ._helpers import get_key_as_string, normalize_separators, resolve_key, strip_backslashes
+from ._helpers import get_key_as_string, normalize_separators, printable, resolve_key, strip_backslashes
 from ._ntapi import NativeRegistry, NativeReply
 from ._winreg_setup import (
     KEY_ENUMERATE_SUB_KEYS,
@@ -173,7 +173,7 @@ class RawKey:
     def _open_handle(self) -> int:
         """Return the handle, refusing a closed key: Windows may already use its number for another."""
         if self._handle is None:
-            raise RegistryHandleInvalidError(f"the registry key is closed: {_printable(self.path)}")
+            raise RegistryHandleInvalidError(f"the registry key is closed: {printable(self.path)}")
         return self._handle
 
     def _listing(self, enumerate_entry: Callable[[int, int, bytearray], NativeReply]) -> Iterator[memoryview]:
@@ -278,14 +278,10 @@ def _text(raw: memoryview) -> str:
     return str(raw, "utf-16-le", "surrogatepass")
 
 
-def _printable(path: str) -> str:
-    return "".join(char if char.isprintable() else ascii(char)[1:-1] for char in path)
-
-
 def _raise_for_status(status: int, path: str) -> None:
     if status == _ntapi.STATUS_SUCCESS:
         return
-    raise _error_for_status(status, _printable(path))
+    raise _error_for_status(status, printable(path))
 
 
 def _error_for_status(status: int, path: str) -> RegistryError:

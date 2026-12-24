@@ -232,7 +232,8 @@ type = "layers"
 layers = [
   "lib_registry.cli",
   "lib_registry._cli_helpers",
-  "lib_registry.registry | lib_registry.raw",
+  "lib_registry.registry | lib_registry.raw | lib_registry.hive",
+  "lib_registry._regf",
   "lib_registry._helpers",
   "lib_registry.records",
   "lib_registry.exceptions | lib_registry._winreg_setup | lib_registry._ntapi",
