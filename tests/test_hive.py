@@ -1,4 +1,4 @@
-"""The hive file reader, over hive files the builder writes; ``test_hive_windows.py`` uses real ones."""
+"""The hive file reader, over hive files the builder writes; ``test_raw_windows.py`` uses real ones."""
 
 import contextlib
 import errno
@@ -6,13 +6,14 @@ import io
 import os
 import pickle
 import random
+import struct
 import tracemalloc
 from collections.abc import Callable
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, cast
 
 import pytest
-from hive_builder import BASE, NOWHERE, HiveBuilder, HiveImage, K, V
+from hive_builder import BASE, NOWHERE, SEGMENT, HiveBuilder, HiveImage, K, RawCells, V
 
 from lib_registry import (
     HiveKey,
@@ -27,6 +28,7 @@ from lib_registry import (
     RegistryNativeError,
     open_hive,
 )
+from lib_registry._regf import HiveFile
 
 pytestmark = pytest.mark.os_agnostic
 
@@ -115,9 +117,24 @@ def test_the_exact_name_wins_over_one_in_another_case(save: Save) -> None:
 
 def test_two_listed_keys_of_one_name_are_each_opened_in_a_walk(save: Save) -> None:
     root = K("ROOT", subkeys=[K("same", written=1), K("same", written=2)])
-    with open_hive(save(HiveBuilder().build(root))) as hive:
+    found: list[RegistryHiveDamagedError] = []
+    with open_hive(save(HiveBuilder().build(root)), on_damage=found.append) as hive:
         opened = [hive.root.open_subkey(subkey.name).info().last_modified_win_timestamp for subkey in hive.root.subkeys()]
     assert opened == [1, 2]
+    # A caller that lists first and opens later gets one of them twice, so it must hear about it.
+    assert ["the name of the one before" in str(error) for error in found] == [True]
+
+
+@pytest.mark.parametrize(("stored", "asked"), [("adm\u0131n", "ADMIN"), ("\u017fys", "SYS"), ("\U00010428", "\U00010400")])
+def test_letters_windows_keeps_apart_are_not_taken_for_each_other(save: Save, stored: str, asked: str) -> None:
+    with open_hive(save(HiveBuilder().build(K("ROOT", subkeys=[K(stored)])))) as hive, pytest.raises(RegistryKeyNotFoundError):
+        hive.root.open_subkey(asked)
+
+
+def test_a_registry_link_is_an_ordinary_key(save: Save) -> None:
+    link = K("link", [V("SymbolicLinkValue", b"\\\0A\0", 6)], flags=0x10)
+    with open_hive(save(HiveBuilder().build(K("ROOT", subkeys=[link])))) as hive:
+        assert [value.name for value in hive.root.open_subkey("link").values()] == ["SymbolicLinkValue"]
 
 
 @pytest.mark.parametrize("name", ["missing", "bravo\\missing", "alpha\\inner"])
@@ -140,9 +157,17 @@ def test_a_key_windows_generates_is_refused_as_in_the_live_registry(save: Save) 
 
 def test_a_closed_hive_refuses_every_read(save: Save) -> None:
     hive = open_hive(save(HiveBuilder().build(family())))
+    empty = hive.root.open_subkey("alpha")
+    listed = next(hive.root.subkeys()).name
     hive.close()
     hive.close()
-    for read in (lambda: list(hive.root.values()), lambda: list(hive.root.subkeys()), lambda: [hive.root.open_subkey("alpha")]):
+    for read in (
+        lambda: list(hive.root.values()),
+        lambda: list(hive.root.subkeys()),
+        lambda: [hive.root.open_subkey(listed)],
+        lambda: list(empty.values()),
+        lambda: list(empty.subkeys()),
+    ):
         with pytest.raises(RegistryHandleInvalidError, match="closed"):
             read()
 
@@ -330,7 +355,7 @@ def test_a_value_listed_twice_is_reported_and_read_once(save: Save) -> None:
     assert len(found) == 1
 
 
-@pytest.mark.parametrize("count", [2, 4])
+@pytest.mark.parametrize("count", [0, 2, 4])
 def test_a_subkey_count_that_does_not_fit_its_list_is_reported(save: Save, count: int) -> None:
     image = HiveBuilder().build(family())
     image.put(image.keys[""] + 20, "<I", count)
@@ -476,6 +501,172 @@ def test_a_record_in_a_huge_cell_costs_only_its_own_size(save: Save) -> None:
     assert peak < 1_000_000
 
 
+def test_a_key_without_subkeys_may_name_a_place_that_holds_no_list(save: Save) -> None:
+    image = HiveBuilder().build(K("ROOT", subkeys=[K("alpha", [V("v", b"12345678")])]))
+    image.put(image.keys["alpha"] + 28, "<I", image.get(image.keys["alpha"] + 40))
+    with open_hive(save(image)) as hive:
+        assert list(hive.root.open_subkey("alpha").subkeys()) == []
+
+
+def test_a_root_that_windows_would_generate_is_damage(save: Save) -> None:
+    with pytest.raises(RegistryHiveDamagedError, match="root"):
+        open_hive(save(HiveBuilder().build(K("ROOT", flags=0x40))))
+
+
+def chain_of(levels: int) -> HiveImage:
+    cells = RawCells()
+    root = above = cells.key()
+    for _ in range(levels):
+        below = cells.key("k", parent=above)
+        cells.put(above + 4 + 20, "<I", 1)
+        cells.put(above + 4 + 28, "<I", cells.leaf(below))
+        above = below
+    return cells.image(root)
+
+
+def test_keys_nested_deeper_than_windows_allows_are_damage(save: Save) -> None:
+    with open_hive(save(chain_of(512))) as hive:
+        assert len(walk(hive.root)) == 513
+    found: list[RegistryHiveDamagedError] = []
+    with open_hive(save(chain_of(3000)), on_damage=found.append) as hive:
+        assert len(walk(hive.root)) == 513
+    assert ["512 levels" in str(error) for error in found] == [True]
+
+
+def test_a_damage_message_stays_short_and_printable_for_any_name(save: Save) -> None:
+    name = "n\0" + "x" * 60_000
+    image = HiveBuilder().build(K("ROOT", subkeys=[K(name, [V("v")])]))
+    image.put(image.values[name, "v"], "<2s", b"xx")
+    found: list[RegistryHiveDamagedError] = []
+    with open_hive(save(image), on_damage=found.append) as hive:
+        assert list(hive.root.open_subkey(name).values()) == []
+    assert "n\\x00xx" in str(found[0])
+    assert len(str(found[0])) < 1000
+
+
+# --- files whose records overlap, so that a small one could cost a lot of work ---------------------
+
+
+def bytes_read(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """The size of every record part read from here on."""
+    sizes: list[int] = []
+    original = HiveFile._bytes  # pyright: ignore[reportPrivateUsage]
+
+    def counting(self: HiveFile, start: int, size: int, *, record: int) -> bytes:
+        sizes.append(size)
+        return original(self, start, size, record=record)
+
+    monkeypatch.setattr(HiveFile, "_bytes", counting)
+    return sizes
+
+
+def broken_values_sharing_a_large_one() -> HiveImage:
+    """Each value reads 60 segments before it meets the broken last one."""
+    cells = RawCells()
+    segment = cells.add(bytes(SEGMENT))
+    data = cells.add(struct.pack("<2sHI", b"db", 60, cells.offsets(*[segment] * 59, NOWHERE)))
+    cells.add(bytes(SEGMENT * 60))
+    values = [cells.value(SEGMENT * 60, data) for _ in range(200)]
+    return cells.image(cells.key(values=(200, cells.offsets(*values))))
+
+
+def values_with_overlapping_names() -> HiveImage:
+    cells = RawCells()
+    first = len(cells.data)
+    for _ in range(1000):
+        cells.data += struct.pack("<i2sHII", -65568, b"vk", 65534, 0x80000000, 0)
+    cells.data += struct.pack("<iI", -65568, 0) + bytes(70_000)
+    return cells.image(cells.key(values=(1000, cells.offsets(*(first + 16 * number for number in range(1000))))))
+
+
+def overlapping_lists_of_subkeys() -> HiveImage:
+    cells = RawCells()
+    count = 500
+    first = len(cells.data)
+    size = -((8 + 4 * count + 7) // 8 * 8)
+    for _ in range(count):
+        cells.data += struct.pack("<i2sH", size, b"li", count)
+    cells.data += bytes(8 * count)
+    index = cells.leaf(*(first + 8 * number for number in range(count)), kind=b"ri")
+    return cells.image(cells.key(subkeys=(5, index)))
+
+
+@pytest.mark.parametrize("build", [broken_values_sharing_a_large_one, values_with_overlapping_names, overlapping_lists_of_subkeys])
+def test_overlapping_records_cost_about_one_reading_of_the_file(save: Save, monkeypatch: pytest.MonkeyPatch, build: Callable[[], HiveImage]) -> None:
+    image = build()
+    found: list[RegistryHiveDamagedError] = []
+    with open_hive(save(image), on_damage=found.append) as hive:
+        read = bytes_read(monkeypatch)
+        for _ in hive.root.values():
+            pass
+        for _ in hive.root.subkeys():
+            pass
+    assert sum(read) < 2.5 * len(image.data)
+    assert ["more than the file holds" in str(error) for error in found].count(True) == 1
+    assert "more than the file holds" in str(found[-1])
+
+
+def test_a_search_among_overlapping_lists_keeps_one_error_not_all(save: Save) -> None:
+    with open_hive(save(overlapping_lists_of_subkeys())) as hive:
+        tracemalloc.start()
+        try:
+            with pytest.raises(RegistryHiveDamagedError):
+                hive.root.open_subkey("x")
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+    assert peak < 500_000
+
+
+def test_keys_that_share_their_values_cannot_multiply_the_file_in_a_walk(save: Save) -> None:
+    cells = RawCells()
+    values = cells.offsets(*(cells.value(16_000, cells.add(bytes(16_000))) for _ in range(12)))
+    root = cells.key()
+    keys = [cells.key(f"k{number}", parent=root, values=(12, values)) for number in range(200)]
+    cells.put(root + 4 + 20, "<I", len(keys))
+    cells.put(root + 4 + 28, "<I", cells.leaf(*keys))
+    image = cells.image(root)
+    found: list[RegistryHiveDamagedError] = []
+    with open_hive(save(image), on_damage=found.append) as hive:
+        read = 0
+        for subkey in hive.root.subkeys():
+            read += sum(len(value.data) for value in hive.root.open_subkey(subkey.name).values())
+        assert 2 * len(image.data) < read < 5 * len(image.data)
+        # The limit is for a walk; listing one key again is the caller's choice.
+        first = hive.root.open_subkey("k0")
+        assert [sum(1 for _ in first.values()) for _ in range(20)] == [12] * 20
+    assert ["the keys share" in str(error) for error in found].count(True) >= 1
+
+
+def test_listing_the_same_keys_again_and_again_is_allowed(save: Save) -> None:
+    image = HiveBuilder().build(K("ROOT", [V("big", bytes(300_000))], [K("a"), K("b")]))
+    with open_hive(save(image)) as hive:
+        assert [(len(list(hive.root.values())), len(list(hive.root.subkeys()))) for _ in range(20)] == [(1, 2)] * 20
+
+
+def test_a_file_filled_with_records_is_read_whole(save: Save) -> None:
+    """Records that do not overlap stay below every limit, however full the file is."""
+    values = [V(f"value {number}", bytes(100)) for number in range(3000)]
+    keys = [K(f"key {number}") for number in range(3000)]
+    for index in ("lh", "ri"):
+        with open_hive(save(HiveBuilder().build(K("ROOT", values, keys, index=index)))) as hive:
+            assert (len(list(hive.root.values())), len(list(hive.root.subkeys()))) == (3000, 3000)
+
+
+def test_the_longest_possible_list_of_subkeys_is_read(save: Save) -> None:
+    cells = RawCells()
+    index = cells.leaf(*[NOWHERE] * 0xFFFF)
+    found = 0
+
+    def count(_: RegistryHiveDamagedError) -> None:
+        nonlocal found
+        found += 1
+
+    with open_hive(save(cells.image(cells.key(subkeys=(0xFFFF, index)))), on_damage=count) as hive:
+        assert list(hive.root.subkeys()) == []
+    assert found == 0xFFFF
+
+
 def test_values_that_share_their_data_cannot_multiply_the_file(save: Save) -> None:
     size = 200_000
     image = HiveBuilder().build(K("ROOT", [V("big", bytes(size)), *(V(f"v{number}", b"12345678") for number in range(50))]))
@@ -498,8 +689,8 @@ def opened(monkeypatch: pytest.MonkeyPatch) -> list[BinaryIO]:
         def __init__(self, path: Path) -> None:
             self.path = path
 
-        def open(self, mode: str) -> BinaryIO:
-            assert mode == "rb"
+        def open(self, mode: str, buffering: int = -1) -> BinaryIO:
+            assert (mode, buffering) == ("rb", 0)
             files.append(FailingDisk(self.path))
             return files[-1]
 
@@ -528,6 +719,39 @@ def test_a_disk_error_is_damage_and_names_its_cause(save: Save, opened: list[Bin
     assert opened[0].closed
     assert ["cannot be read" in str(error) for error in found] == [True]
     assert isinstance(found[0].__cause__, OSError)
+
+
+def test_a_bad_place_on_the_disk_costs_only_the_records_in_it(save: Save, monkeypatch: pytest.MonkeyPatch) -> None:
+    image = HiveBuilder().build(K("ROOT", [V(f"v{number}", b"12345678") for number in range(5000)]))
+    bad = range(100_000, 101_024)
+    tries: list[int] = []
+
+    class BadPlace(io.FileIO):
+        def read(self, size: int | None = -1, /) -> bytes:
+            start = self.tell()
+            if start < bad.stop and start + (size or 0) > bad.start:
+                tries.append(size or 0)
+                raise OSError(errno.EIO, "Input/output error")
+            return super().read(size) or b""
+
+    class DiskPath:
+        def __init__(self, path: Path) -> None:
+            self.path = path
+
+        def open(self, mode: str, buffering: int = -1) -> BinaryIO:
+            return cast("BinaryIO", BadPlace(self.path))
+
+    path = save(image)
+    monkeypatch.setattr("lib_registry._regf.Path", DiskPath)
+    found: list[RegistryHiveDamagedError] = []
+    with open_hive(path, on_damage=found.append) as hive:
+        names = {value.name for value in hive.root.values()}
+    assert len(names) + len(found) == 5000
+    assert len(found) < 40
+    # The whole block is tried once, then only the records themselves.
+    assert [size > 1000 for size in tries].count(True) == 1
+    starts = {place - 4 for place in image.values.values()} | {BASE + image.get(place + 8) for place in image.values.values()}
+    assert {error.offset for error in found} <= starts
 
 
 def test_a_refused_file_is_closed_again(save: Save, opened: list[BinaryIO]) -> None:
@@ -586,6 +810,13 @@ def test_memory_does_not_grow_with_the_file(save: Save) -> None:
     def hive_of(count: int) -> Path:
         return save(HiveBuilder().build(K("ROOT", [V(f"v{number}", bytes(16_000)) for number in range(count)])))
 
+    def hive_of_small_values(count: int) -> Path:
+        cells = RawCells()
+        values = [cells.value(0x80000000, 0) for _ in range(count)]
+        return save(cells.image(cells.key(values=(count, cells.offsets(*values)))))
+
+    # The blocks of the file kept take 4 MiB.
+    assert peak_of_listing(hive_of_small_values(300_000)) < 6_500_000
     peak_of_listing(hive_of(10))
     small = peak_of_listing(hive_of(700))
     large = peak_of_listing(hive_of(2100))

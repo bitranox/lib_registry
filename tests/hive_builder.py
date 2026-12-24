@@ -146,3 +146,44 @@ def _name(name: str) -> tuple[bytes, bool]:
     if all(ord(char) < 256 for char in name):
         return name.encode("latin-1"), True
     return name.encode("utf-16-le", "surrogatepass"), False
+
+
+class RawCells:
+    """Cells written one by one, for files whose records overlap or share others on purpose."""
+
+    def __init__(self) -> None:
+        self.data = bytearray(BIN_HEADER)
+
+    def add(self, content: bytes) -> int:
+        """Append an allocated cell and return its offset as records store it."""
+        offset = len(self.data)
+        size = (len(content) + 4 + 7) // 8 * 8
+        self.data += struct.pack("<i", -size) + content.ljust(size - 4, b"\0")
+        return offset
+
+    def key(self, name: str = "R", *, parent: int = NOWHERE, subkeys: tuple[int, int] = (0, NOWHERE), values: tuple[int, int] = (0, NOWHERE)) -> int:
+        """Append a key; *subkeys* and *values* are each the count and the offset of the list."""
+        header = struct.pack("<2sHQ8I28xHH", b"nk", 0x20, 0, 0, parent, subkeys[0], 0, subkeys[1], NOWHERE, *values, len(name), 0)
+        return self.add(header + name.encode("latin-1"))
+
+    def value(self, size: int, where: int) -> int:
+        """Append a value without a name whose data is at *where*."""
+        return self.add(struct.pack("<2sHIIIHH", b"vk", 0, size, where, 3, 1, 0))
+
+    def offsets(self, *offsets: int) -> int:
+        return self.add(struct.pack(f"<{len(offsets)}I", *offsets))
+
+    def leaf(self, *offsets: int, kind: bytes = b"li") -> int:
+        return self.add(struct.pack(f"<2sH{len(offsets)}I", kind, len(offsets), *offsets))
+
+    def put(self, offset: int, layout: str, *numbers: int | bytes) -> None:
+        """Write at *offset* of the cells; the content of a cell starts 4 bytes behind its offset."""
+        struct.pack_into(layout, self.data, offset, *numbers)
+
+    def image(self, root: int) -> HiveImage:
+        self.data += b"\0" * (-len(self.data) % 4096)
+        self.data[:12] = struct.pack("<4sII", b"hbin", 0, len(self.data))
+        image = HiveImage(bytearray(BASE) + self.data)
+        image.put(0, "<4sIIQIIIIIII", b"regf", 7, 7, 0, 1, 5, 0, 1, root, len(self.data), 1)
+        image.seal()
+        return image

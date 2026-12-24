@@ -875,7 +875,13 @@ catches that per key handles both readers.
   `reg save HKLM\SOFTWARE C:\temp\SOFTWARE`.
 - Hives of Windows NT 4.0 and later are read (format 1.3 to 1.6). Anything else raises `RegistryHiveError`.
 - The performance keys Windows generates are refused with `RegistryNativeError`, as in the live registry.
-- Use one open hive from one thread at a time. Memory does not grow with the file.
+- A file can be made so that its records overlap and a few kilobytes describe terabytes. A listing that reads
+  more than the file holds, and a walk that reads several times that, therefore ends with an error (or a
+  report to `on_damage`). The same goes for keys nested deeper than the 512 levels Windows allows.
+- Values and keys marked as deleted in the differencing hives of Windows containers are listed like others.
+- Open each subkey while you list it, as above. Opening names collected before searches the list each time.
+- Use one open hive from one thread at a time. Memory stays at a few megabytes plus a small share of the file
+  size (about 50 MB for a whole Python process reading 117 MB).
 
 The reader follows the format description by Maxim Suhanov, <https://github.com/msuhanov/regf>.
 

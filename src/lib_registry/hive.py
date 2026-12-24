@@ -22,7 +22,7 @@ from typing import TypeVar
 
 from ._helpers import printable
 from ._ntapi import STATUS_PREDEFINED_HANDLE
-from ._regf import HiveFile, KeyNode, damaged
+from ._regf import NOWHERE, HiveFile, KeyNode, damaged
 from .exceptions import RegistryHiveDamagedError, RegistryKeyError, RegistryKeyNotFoundError, RegistryNativeError
 from .records import KeyInfo, RawSubkey, RawValue
 
@@ -30,6 +30,98 @@ __all__ = ["Hive", "HiveKey", "open_hive"]
 
 DamageCallback = Callable[[RegistryHiveDamagedError], None]
 _T = TypeVar("_T")
+
+#: Windows nests keys no deeper.
+_MAX_DEPTH = 512
+#: How often a walk may read the size of the file. Once is all an intact one needs; the rest is for
+#: a damaged file whose records share a few others, so that it still gives all it holds.
+_READINGS_PER_WALK = 4
+_LONGEST_PATH_SHOWN = 600
+
+
+class _Session:
+    """What the keys of one open hive share.
+
+    Attributes:
+        file: The open file.
+        on_damage: What a listing reports to.
+        bytes_walked: How many bytes the first listings of all keys asked for.
+    """
+
+    def __init__(self, file: HiveFile, on_damage: DamageCallback) -> None:
+        self.file = file
+        self.on_damage = on_damage
+        self.bytes_walked = 0
+        # One bit for each place a record can start at.
+        self._values_listed = bytearray(file.size // 64 + 1)
+        self._subkeys_listed = bytearray(file.size // 64 + 1)
+
+    def is_first_listing(self, node: KeyNode, *, of_values: bool) -> bool:
+        """Return whether the values, or else the subkeys, of a key were not listed before."""
+        listed = self._values_listed if of_values else self._subkeys_listed
+        byte, bit = divmod(node.offset // 8, 8)
+        is_first = not listed[byte] & 1 << bit
+        listed[byte] |= 1 << bit
+        return is_first
+
+
+class _Listing:
+    """One listing: where its damage goes, and how much it read.
+
+    Records of an intact file do not overlap. Those of a file made for it can, and it then takes only
+    a few kilobytes to describe terabytes. So a listing stops once it has read more than the file
+    holds, and so do all of a walk together. A key listed again is not counted for the walk.
+    """
+
+    def __init__(self, session: _Session, key: "HiveKey", report: DamageCallback, *, is_first: bool) -> None:
+        self._session = session
+        self._key = key
+        self._report = report
+        self._is_first = is_first
+        self._bytes = 0
+
+    def attempt(self, read: Callable[[], _T]) -> _T | None:
+        """Return what *read* gives; report damage, naming the key, and return ``None``."""
+        file = self._session.file
+        before = file.bytes_asked
+        try:
+            return read()
+        except RegistryHiveDamagedError as error:
+            located = _located(error, self._key.path)
+        finally:
+            self._bytes += file.bytes_asked - before
+            if self._is_first:
+                self._session.bytes_walked += file.bytes_asked - before
+        self._report(located)
+        return None
+
+    def report(self, offset: int, what: str) -> None:
+        self._report(_located(damaged(offset, what), self._key.path))
+
+    def is_allowed(self, node: KeyNode) -> bool:
+        """Return whether to go on, and report it if not."""
+        size = self._session.file.size
+        if self._bytes > size:
+            self.report(node.offset, "the records of the key overlap: they add up to more than the file holds")
+            return False
+        if self._is_first and self._session.bytes_walked > _READINGS_PER_WALK * size:
+            self.report(node.offset, "the keys share so many records that they add up to several times the file")
+            return False
+        return True
+
+
+class _Places:
+    """The places one listing has met, at most a twentieth of the size of the file."""
+
+    def __init__(self) -> None:
+        self._bits: dict[int, int] = {}
+
+    def is_new(self, offset: int) -> bool:
+        """Remember *offset* and return whether it was not remembered yet."""
+        page, place = divmod(offset // 8, 512)
+        bits = self._bits.get(page, 0)
+        self._bits[page] = bits | 1 << place
+        return not bits >> place & 1
 
 
 class HiveKey:
@@ -41,26 +133,38 @@ class HiveKey:
         path: The path below the root of the hive, ``""`` for the root itself; a name may hold a NUL.
     """
 
-    def __init__(self, file: HiveFile, node: KeyNode, *, path: str, on_damage: DamageCallback) -> None:
+    def __init__(self, session: _Session, node: KeyNode, *, path: str) -> None:
         self.path = path
-        self._file = file
+        self._session = session
+        self._file = session.file
         self._node = node
-        self._on_damage = on_damage
         self._last_listed: KeyNode | None = None
 
     def info(self) -> KeyInfo:
-        """Return the number of subkeys and values the key states and its last write time."""
+        """Return the number of subkeys and values the key states and its last write time.
+
+        Subkeys that Windows kept in memory only are not in the file and not counted.
+        """
         return KeyInfo(self._node.subkeys, self._node.values, self._node.written)
 
     def subkeys(self) -> Iterator[RawSubkey]:
         """Yield each direct subkey with its exact name and last write time.
+
+        Open each while its name is the last one yielded: that costs nothing, while ``open_subkey``
+        otherwise searches the list from its start.
 
         Raises:
             RegistryHiveDamagedError: If a subkey, or their list, is damaged and the hive was opened
                 without *on_damage*.
             RegistryHandleInvalidError: If the hive is closed.
         """
-        for node in self._subkey_nodes(self._on_damage):
+        is_first = self._session.is_first_listing(self._node, of_values=False)
+        listing = _Listing(self._session, self, self._session.on_damage, is_first=is_first)
+        previous: str | None = None
+        for node in self._subkey_nodes(listing):
+            if node.name == previous:
+                listing.report(node.offset, "a subkey has the name of the one before it")
+            previous = node.name
             self._last_listed = node
             yield RawSubkey(node.name, node.written)
 
@@ -72,31 +176,32 @@ class HiveKey:
                 without *on_damage*.
             RegistryHandleInvalidError: If the hive is closed.
         """
-        offsets = self._attempt(lambda: self._file.value_offsets(self._node), self._on_damage)
-        if offsets is None:
+        self._file.ensure_open()
+        node = self._node
+        if not node.values:
             return
-        if len(offsets) != self._node.values:
-            self._on_damage(self._damage(f"the key counts {self._node.values} values, its list has room for {len(offsets)}"))
-        seen: set[int] = set()
-        data_read = 0
-        for offset in offsets:
-            value = self._attempt(partial(self._value, offset, seen), self._on_damage)
-            if value is None:
-                continue
-            data_read += len(value.data)
-            if data_read > self._file.size:
-                # Only values that share their data get here. Without this limit a small file could
-                # make a listing run for days.
-                self._on_damage(self._damage("the values hold more data than the file"))
+        listing = _Listing(self._session, self, self._session.on_damage, is_first=self._session.is_first_listing(node, of_values=True))
+        length = listing.attempt(partial(self._file.value_list_length, node))
+        if length is None:
+            return
+        if length != node.values:
+            listing.report(node.offset, f"the key counts {node.values} values, its list has room for {length}")
+        offsets = self._file.value_offsets(node, length)
+        seen = _Places()
+        while (offset := listing.attempt(partial(next, offsets, None))) is not None:
+            value = listing.attempt(partial(self._value, offset, seen))
+            if not listing.is_allowed(node):
                 return
-            yield value
+            if value is not None:
+                yield value
 
     def open_subkey(self, name: str) -> "HiveKey":
         r"""Open a subkey by the exact name ``subkeys()`` gave, or by a ``\``-separated path below this key.
 
         As in Windows the case does not matter; a name equal in case is preferred. ``/`` is an
         ordinary character of a key name here. A registry link is opened itself; its target is the
-        value ``SymbolicLinkValue``.
+        value ``SymbolicLinkValue``, and a path does not lead through it. If a damaged hive holds two
+        subkeys of one name, the one listed last is opened, else the first.
 
         Args:
             name: The name or relative path.
@@ -128,6 +233,7 @@ class HiveKey:
         self.close()
 
     def _open_child(self, name: str) -> "HiveKey":
+        self._file.ensure_open()
         if not name:
             raise RegistryKeyError("a registry key name must not be empty")
         path = f"{self.path}\\{name}" if self.path else name
@@ -140,56 +246,87 @@ class HiveKey:
                 f"registry key is generated by Windows and stores nothing: {printable(path)}",
                 ntstatus=STATUS_PREDEFINED_HANDLE,
             )
-        return HiveKey(self._file, node, path=path, on_damage=self._on_damage)
+        return HiveKey(self._session, node, path=path)
 
     def _find(self, name: str, path: str) -> KeyNode:
-        damage: list[RegistryHiveDamagedError] = []
+        damage: RegistryHiveDamagedError | None = None
+
+        def keep_first(error: RegistryHiveDamagedError) -> None:
+            nonlocal damage
+            damage = damage or error
+
         folded = _upper(name)
         similar: KeyNode | None = None
-        for node in self._subkey_nodes(damage.append):
+        for node in self._subkey_nodes(_Listing(self._session, self, keep_first, is_first=False)):
             if node.name == name:
                 return node
-            if similar is None and _upper(node.name) == folded:
+            if similar is None and len(node.name) == len(name) and _upper(node.name) == folded:
                 similar = node
         if similar is not None:
             return similar
-        if damage:
-            raise damage[0]
+        if damage is not None:
+            raise damage
         raise RegistryKeyNotFoundError(f"registry key not found: {printable(path)}")
 
-    def _subkey_nodes(self, report: DamageCallback) -> Iterator[KeyNode]:
-        """Yield the record of each subkey and hand each damaged place to *report*."""
-        seen: set[int] = set()
-        for offset in self._subkey_offsets(report):
-            node = self._attempt(partial(self._subkey, offset, seen), report)
+    def _subkey_nodes(self, listing: _Listing) -> Iterator[KeyNode]:
+        """Yield the record of each subkey."""
+        self._file.ensure_open()
+        seen = _Places()
+        for offset in self._subkey_offsets(listing):
+            node = listing.attempt(partial(self._subkey, offset, seen))
+            if not listing.is_allowed(self._node):
+                return
             if node is not None:
                 yield node
 
-    def _subkey_offsets(self, report: DamageCallback) -> Iterator[int]:
-        lists = self._attempt(lambda: self._file.subkey_lists(self._node), report)
-        if lists is None:
+    def _subkey_offsets(self, listing: _Listing) -> Iterator[int]:
+        node = self._node
+        if not node.subkeys and not self._has_forgotten_subkeys():
             return
+        if self.path.count("\\") >= _MAX_DEPTH - 1:
+            listing.report(node.offset, f"keys are nested deeper than {_MAX_DEPTH} levels")
+            return
+        top = listing.attempt(partial(self._file.subkey_list, node.subkey_list))
+        if top is None:
+            return
+        is_split, offsets = top
         listed = 0
         is_intact = True
-        seen: set[int] = set()
-        for list_offset in lists:
-            offsets = self._attempt(partial(self._part_of_list, list_offset, seen), report)
-            if offsets is None:
-                is_intact = False
-                continue
-            listed += len(offsets)
+        if not is_split:
+            listed = len(offsets)
             yield from offsets
-        if is_intact and listed != self._node.subkeys:
-            report(self._damage(f"the key counts {self._node.subkeys} subkeys, its list holds {listed}"))
+        else:
+            seen = _Places()
+            for list_offset in offsets:
+                part = listing.attempt(partial(self._part_of_list, list_offset, seen))
+                if part is None:
+                    is_intact = False
+                    continue
+                listed += len(part)
+                yield from part
+        if is_intact and listed != node.subkeys:
+            listing.report(node.offset, f"the key counts {node.subkeys} subkeys, its list holds {listed}")
+
+    def _has_forgotten_subkeys(self) -> bool:
+        """Return whether a key that counts no subkeys still names a list that holds some."""
+        if self._node.subkey_list == NOWHERE:
+            return False
+        try:
+            return bool(self._file.subkey_list(self._node.subkey_list)[1])
+        except RegistryHiveDamagedError:
+            return False
 
     # Each of the three reads one record once: a damaged file may name the same one again and again,
     # and a walk would then never end.
 
-    def _part_of_list(self, offset: int, seen: set[int]) -> tuple[int, ...]:
+    def _part_of_list(self, offset: int, seen: _Places) -> tuple[int, ...]:
         self._refuse_repeated(offset, seen, "a list of subkeys")
-        return self._file.subkey_offsets(offset)
+        is_split, offsets = self._file.subkey_list(offset)
+        if is_split:
+            raise damaged(offset, "a part of a list of subkeys is split again")
+        return offsets
 
-    def _subkey(self, offset: int, seen: set[int]) -> KeyNode:
+    def _subkey(self, offset: int, seen: _Places) -> KeyNode:
         self._refuse_repeated(offset, seen, "a subkey")
         node = self._file.key(offset)
         # A key names the one above it, so a key reached from two places, or a circle, shows here.
@@ -201,27 +338,14 @@ class HiveKey:
             raise damaged(offset, "a subkey has an impossible name")
         return node
 
-    def _value(self, offset: int, seen: set[int]) -> RawValue:
+    def _value(self, offset: int, seen: _Places) -> RawValue:
         self._refuse_repeated(offset, seen, "a value")
         return self._file.value(offset)
 
-    @staticmethod
-    def _refuse_repeated(offset: int, seen: set[int], what: str) -> None:
-        if offset in seen:
+    def _refuse_repeated(self, offset: int, seen: _Places, what: str) -> None:
+        # Reading refuses the others, and remembering them could take more memory than the file has.
+        if offset % 8 == 0 and offset < self._file.size and not seen.is_new(offset):
             raise damaged(offset, f"{what} is listed twice")
-        seen.add(offset)
-
-    def _attempt(self, read: Callable[[], _T], report: DamageCallback) -> _T | None:
-        """Return what *read* gives; hand damage to *report*, naming the key, and return ``None``."""
-        try:
-            return read()
-        except RegistryHiveDamagedError as error:
-            located = _located(error, self.path)
-        report(located)
-        return None
-
-    def _damage(self, what: str) -> RegistryHiveDamagedError:
-        return _located(damaged(self._node.offset, what), self.path)
 
 
 class Hive:
@@ -243,7 +367,9 @@ class Hive:
             root = file.key(file.root)
         except RegistryHiveDamagedError as error:
             raise _located(error, "") from error
-        self.root = HiveKey(file, root, path="", on_damage=on_damage)
+        if root.is_predefined_handle:
+            raise damaged(root.offset, "the root key is marked as one Windows generates")
+        self.root = HiveKey(_Session(file, on_damage), root, path="")
 
     def close(self) -> None:
         """Close the file; closing it again does nothing."""
@@ -272,6 +398,7 @@ def open_hive(file_name: str | os.PathLike[str], *, on_damage: DamageCallback | 
             refuses to open the hives it is using; save a copy with ``reg save``.
         RegistryHiveError: If the file is not a hive, or one of a version older than Windows NT 4.0.
         RegistryHiveDamagedError: If the root key is damaged.
+        ValueError: If *file_name* holds a NUL.
     """
     file = HiveFile(file_name)
     try:
@@ -286,12 +413,20 @@ def _raise(error: RegistryHiveDamagedError) -> None:
 
 
 def _located(error: RegistryHiveDamagedError, path: str) -> RegistryHiveDamagedError:
-    where = f"registry key {printable(path)}" if path else "the root key"
+    shown = printable(path)
+    if len(shown) > _LONGEST_PATH_SHOWN:
+        # A stored name can have 65535 characters, and a caller may keep every error.
+        shown = f"{shown[: _LONGEST_PATH_SHOWN // 2]}...{shown[-_LONGEST_PATH_SHOWN // 2 :]}"
+    where = f"registry key {shown}" if path else "the root key"
     located = RegistryHiveDamagedError(f"the registry hive is damaged in {where}: {error}", offset=error.offset)
     located.__cause__ = error.__cause__
     return located
 
 
 def _upper(name: str) -> str:
-    """Return the name for comparing without case: character by character, as Windows does."""
-    return "".join(upper if len(upper := char.upper()) == 1 else char for char in name)
+    """Return the name for comparing without case.
+
+    Only pairs of letters count, in the first 65536 characters, as for Windows: Python would also turn
+    a long s into S and a dotless i into I, and so open a key that only looks like the wanted one.
+    """
+    return "".join(upper if (upper := char.upper()).lower() == char and char <= "\uffff" else char for char in name)
