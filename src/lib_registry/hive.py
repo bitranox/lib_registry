@@ -181,7 +181,8 @@ class HiveKey:
         if not node.values:
             return
         listing = _Listing(self._session, self, self._session.on_damage, is_first=self._session.is_first_listing(node, of_values=True))
-        length = listing.attempt(partial(self._file.value_list_length, node))
+        # The keys listed before can have used up what a walk may read.
+        length = listing.attempt(partial(self._file.value_list_length, node)) if listing.is_allowed(node) else None
         if length is None:
             return
         if length != node.values:
@@ -281,7 +282,9 @@ class HiveKey:
 
     def _subkey_offsets(self, listing: _Listing) -> Iterator[int]:
         node = self._node
-        if not node.subkeys and not (listing.attempt(self._has_forgotten_subkeys) and listing.is_allowed(node)):
+        if not listing.is_allowed(node):
+            return
+        if not node.subkeys and not listing.attempt(self._has_forgotten_subkeys):
             return
         if self.path.count("\\") >= _MAX_DEPTH - 1:
             listing.report(node.offset, f"keys are nested deeper than {_MAX_DEPTH} levels")

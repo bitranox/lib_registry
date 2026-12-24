@@ -648,6 +648,31 @@ def test_looking_for_forgotten_subkeys_counts_as_work_too(save: Save, monkeypatc
     assert "the keys share" in str(found[-1])
 
 
+@pytest.mark.parametrize("of_values", [True, False])
+def test_keys_opened_beforehand_share_the_limit_of_the_walk(save: Save, monkeypatch: pytest.MonkeyPatch, *, of_values: bool) -> None:
+    cells = RawCells()
+    root = cells.key()
+    if of_values:
+        values = cells.offsets(cells.value(500_000, cells.add(struct.pack("<2sHI", b"db", 31, cells.offsets(*[cells.add(bytes(SEGMENT))] * 31)))))
+        cells.add(bytes(500_000))
+        keys = [cells.key(f"k{number}", parent=root, values=(1, values)) for number in range(100)]
+    else:
+        empty_list = cells.add(struct.pack("<2sH", b"li", 0) + bytes(LONGEST_LIST_CELL))
+        keys = [cells.key(f"k{number}", parent=root, subkeys=(0, empty_list)) for number in range(100)]
+    cells.put(root + 4 + 20, "<I", len(keys))
+    cells.put(root + 4 + 28, "<I", cells.leaf(*keys))
+    image = cells.image(root)
+    found: list[RegistryHiveDamagedError] = []
+    with open_hive(save(image), on_damage=found.append) as hive:
+        opened = [hive.root.open_subkey(subkey.name) for subkey in hive.root.subkeys()]
+        assert (len(opened), found) == (100, [])
+        read = bytes_read(monkeypatch)
+        for key in opened:
+            assert len(list(key.values() if of_values else key.subkeys())) <= 1
+    assert sum(read) < 6 * len(image.data)
+    assert "the keys share" in str(found[-1])
+
+
 def test_a_damage_message_never_escapes_a_whole_long_name(save: Save, monkeypatch: pytest.MonkeyPatch) -> None:
     lengths: list[int] = []
 
