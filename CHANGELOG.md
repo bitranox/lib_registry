@@ -5,6 +5,8 @@ the [Keep a Changelog](https://keepachangelog.com/) format.
 
 ## [Unreleased]
 
+## [3.5.0] - 2026-12-24
+
 ### Added
 
 - `open_raw_key` and `RawKey`: read the live Windows registry with the exact stored bytes, types and
